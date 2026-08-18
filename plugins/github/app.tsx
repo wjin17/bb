@@ -9,7 +9,14 @@
 // (#/issues/<owner>/<repo>/<n>, #/pulls/<owner>/<repo>/<n>) since navPanel
 // owns /plugins/github/github/* via subPath routing. A threadPanelAction opens the same PR view in a
 // thread's right panel, auto-resolved to that thread's PR.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   definePluginApp,
   useBbNavigate,
@@ -17,7 +24,7 @@ import {
   useRpc,
   type PluginNavPanelProps,
   type PluginThreadPanelProps,
-} from "@bb/plugin-sdk/app";
+} from "@get-bb/plugin-sdk/app";
 import type { githubRpcContract } from "./server.js";
 // Shimmed to the host's copy at build time (shared worker-pool context +
 // shiki stays out of the plugin bundle) — diffs render with the same syntax
@@ -358,6 +365,28 @@ function ChevronDownIcon() {
       className="shrink-0 opacity-50"
     >
       <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
+function RefreshIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M21 12a9 9 0 0 0-15.2-6.5L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M3 12a9 9 0 0 0 15.2 6.5L21 16" />
+      <path d="M16 16h5v5" />
     </svg>
   );
 }
@@ -777,13 +806,14 @@ function FilterBar({
 // The list: a column-headed table.
 // ---------------------------------------------------------------------------
 
-// Shared column widths so the header row lines up with item rows.
+// Shared column widths so the header row lines up with item rows. The table
+// switches modes against its own width, not the browser viewport.
 const COL = {
-  id: "w-12 shrink-0",
-  assignee: "hidden w-28 shrink-0 lg:block",
-  status: "w-28 shrink-0",
-  updated: "hidden w-16 shrink-0 text-right md:block",
-  actions: "flex w-32 shrink-0 items-center justify-end gap-1",
+  id: "shrink-0 @[48rem]:w-12",
+  assignee: "shrink-0 @[48rem]:w-20",
+  status: "shrink-0 @[48rem]:w-24",
+  updated: "hidden w-14 shrink-0 text-right @[48rem]:block",
+  actions: "ml-auto flex shrink-0 items-center justify-end gap-1 @[48rem]:ml-0 @[48rem]:w-24",
 } as const;
 
 function AssigneeCell({ assignees }: { assignees: string[] }) {
@@ -824,9 +854,11 @@ function StatusCell({ item }: { item: Item }) {
           variant="ghost"
           className="h-7 gap-1.5 px-2 text-xs font-normal"
           onClick={(event) => event.stopPropagation()}
+          aria-label={`Change issue #${item.number} state, currently ${item.state.toLowerCase()}`}
+          aria-busy={pending}
         >
           <StateDot kind="issue" state={item.state} />
-          {pending ? "…" : item.state.toLowerCase()}
+          <span>{pending ? "…" : item.state.toLowerCase()}</span>
           <ChevronDownIcon />
         </Button>
       </DropdownMenuTrigger>
@@ -920,40 +952,46 @@ function ItemRow({
   const busy = spawningKey === `${item.repo}#${item.number}`;
   return (
     <div
-      className="flex cursor-pointer items-center gap-3 px-3 py-2 hover:bg-accent/50"
+      className="grid cursor-pointer grid-cols-1 gap-y-2 px-3 py-3 hover:bg-accent/50 @[48rem]:flex @[48rem]:items-center @[48rem]:gap-3 @[48rem]:py-2"
       onClick={onOpen}
     >
-      <span className={`${COL.id} font-mono text-xs text-muted-foreground`}>
-        #{item.number}
-      </span>
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="min-w-0 truncate text-sm text-foreground">{item.title}</span>
-        <LabelChips labels={item.labels} className="hidden shrink-0 xl:flex" />
+      <span className="flex min-w-0 flex-col items-start gap-1.5 @[48rem]:order-2 @[48rem]:flex-1 @[48rem]:flex-row @[48rem]:items-center @[48rem]:gap-2">
+        <span className="min-w-0 flex-1 line-clamp-3 text-sm font-medium leading-snug text-foreground @[48rem]:line-clamp-1 @[48rem]:leading-normal">
+          {item.title}
+        </span>
+        <LabelChips labels={item.labels} className="hidden shrink-0 @[60rem]:flex" />
         <ThreadPills links={links} />
       </span>
-      <span className={`${COL.assignee} text-xs text-muted-foreground`}>
-        <AssigneeCell assignees={item.assignees} />
-      </span>
-      <span className={COL.status}>
-        <StatusCell item={item} />
-      </span>
-      <span className={`${COL.updated} text-xs text-muted-foreground`}>
-        {relativeTime(item.updatedAt)}
-      </span>
-      <span className={COL.actions}>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7"
-          disabled={spawningKey !== null}
-          onClick={(event) => {
-            event.stopPropagation();
-            spawn(item.kind === "issue" ? "startWork" : "startReview", item.repo, item.number);
-          }}
+      <span className="flex min-w-0 items-center gap-2 @[48rem]:contents">
+        <span className={`${COL.id} font-mono text-xs text-muted-foreground @[48rem]:order-1`}>
+          #{item.number}
+        </span>
+        <span
+          className={`${COL.assignee} ${item.assignees.length === 0 ? "hidden @[48rem]:flex" : "flex"} text-xs text-muted-foreground @[48rem]:order-3`}
         >
-          {busy ? "…" : item.kind === "issue" ? "Start" : "Review"}
-        </Button>
-        <RowMenu item={item} />
+          <AssigneeCell assignees={item.assignees} />
+        </span>
+        <span className={`${COL.status} @[48rem]:order-4`}>
+          <StatusCell item={item} />
+        </span>
+        <span className={`${COL.updated} text-xs text-muted-foreground @[48rem]:order-5`}>
+          {relativeTime(item.updatedAt)}
+        </span>
+        <span className={`${COL.actions} @[48rem]:order-6`}>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7"
+            disabled={spawningKey !== null}
+            onClick={(event) => {
+              event.stopPropagation();
+              spawn(item.kind === "issue" ? "startWork" : "startReview", item.repo, item.number);
+            }}
+          >
+            {busy ? "…" : item.kind === "issue" ? "Start" : "Review"}
+          </Button>
+          <RowMenu item={item} />
+        </span>
       </span>
     </div>
   );
@@ -963,12 +1001,28 @@ function TableSkeleton() {
   return (
     <div className="divide-y divide-border">
       {[0, 1, 2, 3].map((row) => (
-        <div key={row} className="flex items-center gap-3 px-3 py-3">
-          <Skeleton className="h-3 w-10" />
-          <Skeleton className="h-3 flex-1" />
-          <Skeleton className="hidden h-3 w-24 lg:block" />
-          <Skeleton className="h-3 w-24" />
-          <Skeleton className="hidden h-3 w-12 md:block" />
+        <div
+          key={row}
+          className="grid grid-cols-1 gap-y-3 px-3 py-3 @[48rem]:flex @[48rem]:items-center @[48rem]:gap-3"
+        >
+          <Skeleton className="h-3 w-4/5 @[48rem]:order-2 @[48rem]:flex-1" />
+          <span className="flex items-center gap-2 @[48rem]:contents">
+            <span className={`${COL.id} @[48rem]:order-1`}>
+              <Skeleton className="h-3 w-10" />
+            </span>
+            <span className={`${COL.assignee} flex @[48rem]:order-3`}>
+              <Skeleton className="size-5 rounded-full @[48rem]:h-3 @[48rem]:w-16" />
+            </span>
+            <span className={`${COL.status} @[48rem]:order-4`}>
+              <Skeleton className="h-3 w-16" />
+            </span>
+            <span className={`${COL.updated} @[48rem]:order-5`}>
+              <Skeleton className="ml-auto h-3 w-12" />
+            </span>
+            <span className={`${COL.actions} @[48rem]:order-6`}>
+              <Skeleton className="h-7 w-20" />
+            </span>
+          </span>
         </div>
       ))}
     </div>
@@ -1021,8 +1075,8 @@ function ItemsTable({
   }
 
   return (
-    <div className="overflow-hidden rounded-lg border border-border bg-card">
-      <div className="flex items-center gap-3 border-b border-border bg-muted/50 px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+    <div className="@container overflow-hidden rounded-lg border border-border bg-card">
+      <div className="hidden items-center gap-3 border-b border-border bg-muted/50 px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground @[48rem]:flex">
         <span className={COL.id}>ID</span>
         <span className="min-w-0 flex-1">Title</span>
         <span className={COL.assignee}>Assignee</span>
@@ -1542,6 +1596,55 @@ function ChecksSection({ checks }: { checks: PullCheck[] }) {
   );
 }
 
+function readHostCodeTheme(): { dark: string; light: string } {
+  const root = document.documentElement.dataset;
+  return {
+    dark: root.bbCodeThemeDark ?? "pierre-dark",
+    light: root.bbCodeThemeLight ?? "pierre-light",
+  };
+}
+
+/** Read lazily: this module also loads outside a DOM, such as in the plugin
+    bundle tests, where a module-eval `document` access throws. */
+let hostCodeTheme: { dark: string; light: string } | null = null;
+const hostCodeThemeListeners = new Set<() => void>();
+let hostCodeThemeObserver: MutationObserver | null = null;
+
+function getHostCodeTheme(): { dark: string; light: string } {
+  hostCodeTheme ??= readHostCodeTheme();
+  return hostCodeTheme;
+}
+
+function subscribeHostCodeTheme(onStoreChange: () => void): () => void {
+  hostCodeThemeListeners.add(onStoreChange);
+  if (hostCodeThemeObserver === null) {
+    hostCodeThemeObserver = new MutationObserver(() => {
+      const next = readHostCodeTheme();
+      const current = getHostCodeTheme();
+      if (next.dark === current.dark && next.light === current.light) {
+        return;
+      }
+      hostCodeTheme = next;
+      for (const listener of hostCodeThemeListeners) listener();
+    });
+    hostCodeThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-bb-code-theme-dark", "data-bb-code-theme-light"],
+    });
+  }
+  return () => {
+    hostCodeThemeListeners.delete(onStoreChange);
+  };
+}
+
+function useHostCodeTheme(): { dark: string; light: string } {
+  return useSyncExternalStore(
+    subscribeHostCodeTheme,
+    getHostCodeTheme,
+    getHostCodeTheme,
+  );
+}
+
 /** The host toggles dark mode via a `dark` class on <html>; pierre's diff
     themes are picked per render, so track it live. */
 function useIsDarkTheme(): boolean {
@@ -1569,6 +1672,7 @@ function useIsDarkTheme(): boolean {
  */
 function DiffPatch({ path, patch }: { path: string; patch: string }) {
   const dark = useIsDarkTheme();
+  const codeTheme = useHostCodeTheme();
   const fileDiff = useMemo<FileDiffMetadata | null>(() => {
     const normalized = patch.replace(/\r\n/g, "\n").trimEnd();
     if (normalized.length === 0) return null;
@@ -1588,8 +1692,9 @@ function DiffPatch({ path, patch }: { path: string; patch: string }) {
         overflow: "scroll",
         disableFileHeader: true,
         themeType: dark ? "dark" : "light",
+        theme: codeTheme,
       }) as const,
-    [dark],
+    [codeTheme, dark],
   );
   if (fileDiff === null) {
     return (
@@ -2187,7 +2292,7 @@ function PanelHeader() {
   }, [rpc]);
   return (
     <>
-      <span className="text-xs text-muted-foreground">
+      <span className="hidden text-xs text-muted-foreground sm:inline">
         {failed
           ? "Sync failed — check `gh auth status`"
           : status === null
@@ -2198,8 +2303,16 @@ function PanelHeader() {
                 }`
               : "GitHub CLI not authenticated"}
       </span>
-      <Button size="sm" variant="outline" disabled={syncing} onClick={refresh}>
-        {syncing ? "Syncing…" : "Refresh"}
+      <Button
+        size="sm"
+        variant="outline"
+        className="size-8 gap-1.5 px-0 sm:h-8 sm:w-auto sm:px-3"
+        disabled={syncing}
+        onClick={refresh}
+        aria-label={syncing ? "Syncing GitHub data" : "Refresh GitHub data"}
+      >
+        <RefreshIcon className={syncing ? "animate-spin" : undefined} />
+        <span className="hidden sm:inline">{syncing ? "Syncing…" : "Refresh"}</span>
       </Button>
     </>
   );
@@ -2228,7 +2341,7 @@ function GithubPanel({ subPath }: PluginNavPanelProps) {
   }, []);
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
+    <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 md:p-5">
       <PageBody className="max-w-5xl">
         <GithubPanelBody
           route={route}

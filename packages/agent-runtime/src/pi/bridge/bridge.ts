@@ -1,25 +1,49 @@
 #!/usr/bin/env node
 
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
 } from "node:fs";
-import { dirname, extname } from "node:path";
-import { resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { dirname } from "node:path";
 import { z } from "zod";
+import type { ThreadEvent, ThreadEventContextWindowUsage } from "@bb/domain";
+import { isStandaloneBuiltinCompactCommand, turnScope } from "@bb/domain";
 import {
+  BRIDGE_JSON_RPC_ERRORS,
+  BRIDGE_NOTIFICATION_METHODS,
+  PROVIDER_BRIDGE_PROTOCOL_VERSION,
+  modelListParamsSchema,
+  threadDiscardParamsSchema,
+  threadForkParamsSchema,
+  threadResumeParamsSchema,
+  threadStartParamsSchema,
+  threadStopParamsSchema,
+  turnStartParamsSchema,
+  turnSteerParamsSchema,
+  skillsConfigureParamsSchema,
+  type InitializeResult,
+} from "@bb/provider-bridge-protocol";
+import {
+  UNSTAMPED_THREAD_ID,
+  bridgeRequestEnvelopeSchema,
+  buildAcceptedUserMessageEvent,
+  createBridgeIo,
+  createBridgeLineHandler,
+  createBridgeSessionRegistry,
   decodeBridgeJsonRpcResponse,
-  decodeToolCallResponsePayload,
-  jsonRpcEnvelopeSchema,
-  type BridgeToolCallRequest,
-} from "../../shared/bridge-tool-calls.js";
-import type { ThreadEventContextWindowUsage } from "@bb/domain";
+  mimeTypeFromExtension,
+  queueAcceptedUserMessage,
+  runBridgeRequest,
+  experimental_defineProviderBridge,
+} from "@bb/provider-bridge-protocol/bridge-kit";
+import type {
+  BridgeToolCallRequest,
+  PendingBridgeToolCall,
+} from "@bb/provider-bridge-protocol/bridge-kit";
 import {
   SessionManager,
   type AgentSessionEvent,
@@ -27,19 +51,19 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
-  PiSdkSession,
-  type PiSdkSessionOptions,
-  type ShellEnvOverrides,
-} from "./sdk-session.js";
+  createPiEventTranslator,
+  type PiEventTranslator,
+} from "../event-translation.js";
+import {
+  buildPiSessionParams,
+  type PiSessionParams,
+} from "../session-params.js";
+import { PiSdkSession, type PiSdkSessionOptions } from "./sdk-session.js";
 import {
   resolvePiBridgeSessionDir,
   resolvePiSessionFilePath,
 } from "./session-paths.js";
-import {
-  buildDynamicTools,
-  type DynamicToolDefinition,
-  type ToolCallForwarder,
-} from "./tool-proxy.js";
+import { buildDynamicTools, type DynamicToolDefinition } from "./tool-proxy.js";
 import { listPiBridgeModels } from "./model-list.js";
 import { getPiModelRuntime } from "./model-runtime.js";
 import {
@@ -51,213 +75,127 @@ import {
 // Command schema — defines what JSON-RPC requests this bridge accepts
 // ---------------------------------------------------------------------------
 
-interface PiInstructionOverrideParams {
-  baseInstructions?: string;
-  appendSystemPrompt?: string;
-}
-
-interface BuildPiSessionOptionsParams extends PiInstructionOverrideParams {
-  additionalSkillPaths?: readonly string[];
-  cwd: string;
-  model?: string;
-  sessionPath?: string;
-  thinkingLevel?: PiReasoningLevel;
-}
-
 interface BuildPiSessionOptionsArgs {
-  params: BuildPiSessionOptionsParams;
-  shellEnvOverrides: ShellEnvOverrides;
+  params: PiSessionParams;
   threadId: string;
 }
 
-function hasAtMostOnePiInstructionOverride(
-  params: PiInstructionOverrideParams,
-): boolean {
-  return (
-    params.baseInstructions === undefined ||
-    params.appendSystemPrompt === undefined
-  );
-}
-
-const piInstructionOverrideSchemaOptions = {
-  message: "Provide either baseInstructions or appendSystemPrompt, not both",
-  path: ["appendSystemPrompt"],
-};
-
-const piReasoningLevelValues = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
-const piReasoningLevelSchema = z.enum(piReasoningLevelValues);
-type PiReasoningLevel = z.infer<typeof piReasoningLevelSchema>;
-const piAdditionalSkillPathsSchema = z.array(z.string()).optional();
-
-const piThreadStartParamsSchema = z
-  .object({
-    threadId: z.string().optional(),
-    cwd: z.string(),
-    additionalSkillPaths: piAdditionalSkillPathsSchema,
-    baseInstructions: z.string().optional(),
-    appendSystemPrompt: z.string().optional(),
-    config: z.record(z.string(), z.unknown()).optional(),
-    model: z.string().optional(),
-    reasoningLevel: piReasoningLevelSchema.optional(),
-    input: z.array(z.unknown()).optional(),
-    dynamicTools: z
-      .array(
-        z.object({
-          name: z.string(),
-          description: z.string(),
-          inputSchema: z.unknown(),
-        }),
-      )
-      .optional(),
-  })
-  .refine(
-    hasAtMostOnePiInstructionOverride,
-    piInstructionOverrideSchemaOptions,
-  );
-
-const piThreadResumeParamsSchema = z
-  .object({
-    threadId: z.string(),
-    cwd: z.string(),
-    sessionPath: z.string().optional(),
-    additionalSkillPaths: piAdditionalSkillPathsSchema,
-    baseInstructions: z.string().optional(),
-    appendSystemPrompt: z.string().optional(),
-    config: z.record(z.string(), z.unknown()).optional(),
-    model: z.string().optional(),
-    reasoningLevel: piReasoningLevelSchema.optional(),
-    dynamicTools: z
-      .array(
-        z.object({
-          name: z.string(),
-          description: z.string(),
-          inputSchema: z.unknown(),
-        }),
-      )
-      .optional(),
-  })
-  .refine(
-    hasAtMostOnePiInstructionOverride,
-    piInstructionOverrideSchemaOptions,
-  );
-
-const piThreadForkParamsSchema = z
-  .object({
-    threadId: z.string(),
-    sourceProviderThreadId: z.string(),
-    cwd: z.string(),
-    additionalSkillPaths: piAdditionalSkillPathsSchema,
-    baseInstructions: z.string().optional(),
-    appendSystemPrompt: z.string().optional(),
-    config: z.record(z.string(), z.unknown()).optional(),
-    model: z.string().optional(),
-    reasoningLevel: piReasoningLevelSchema.optional(),
-    dynamicTools: z
-      .array(
-        z.object({
-          name: z.string(),
-          description: z.string(),
-          inputSchema: z.unknown(),
-        }),
-      )
-      .optional(),
-  })
-  .refine(
-    hasAtMostOnePiInstructionOverride,
-    piInstructionOverrideSchemaOptions,
-  );
-
+/**
+ * The canonical Provider Bridge Protocol params, per method. `model/list` and
+ * `thread/discard` address the session by bb thread id — pi's provider
+ * identity is that id, so it carries `providerThreadId` without reading it.
+ */
 const piCommandSchema = z.discriminatedUnion("method", [
   z.object({
     method: z.literal("initialize"),
-    params: z.object({
-      clientInfo: z.object({ name: z.string(), version: z.string() }),
-    }),
+    params: z
+      .object({
+        protocolVersion: z.number().int().positive(),
+        client: z.object({ name: z.string(), version: z.string() }),
+      })
+      .passthrough(),
   }),
   z.object({
     method: z.literal("model/list"),
-    params: z.object({ cwd: z.string().optional() }),
+    params: modelListParamsSchema,
   }),
   z.object({
     method: z.literal("thread/start"),
-    params: piThreadStartParamsSchema,
+    params: threadStartParamsSchema,
   }),
   z.object({
     method: z.literal("thread/resume"),
-    params: piThreadResumeParamsSchema,
+    params: threadResumeParamsSchema,
   }),
   z.object({
     method: z.literal("thread/fork"),
-    params: piThreadForkParamsSchema,
+    params: threadForkParamsSchema,
   }),
   z.object({
     method: z.literal("turn/start"),
-    params: z.object({
-      threadId: z.string(),
-      input: z.array(z.unknown()),
-      model: z.string().optional(),
-    }),
+    params: turnStartParamsSchema,
   }),
   z.object({
     method: z.literal("turn/steer"),
-    params: z.object({
-      threadId: z.string(),
-      expectedTurnId: z.string(),
-      input: z.array(z.unknown()),
-    }),
+    params: turnSteerParamsSchema,
   }),
   z.object({
     method: z.literal("thread/stop"),
-    params: z.object({
-      threadId: z.string(),
-    }),
+    params: threadStopParamsSchema,
+  }),
+  z.object({
+    method: z.literal("thread/discard"),
+    params: threadDiscardParamsSchema,
+  }),
+  z.object({
+    method: z.literal("skills/configure"),
+    params: skillsConfigureParamsSchema,
   }),
 ]);
 
 export type PiCommand = z.infer<typeof piCommandSchema>;
 
-function decodePiJsonRpcRequest(
-  raw: unknown,
-): (PiCommand & { jsonrpc: "2.0"; id: string | number }) | null {
-  const envelope = jsonRpcEnvelopeSchema.safeParse(raw);
-  if (!envelope.success) return null;
+/**
+ * The known-method set, derived from the schema union so it cannot drift
+ * (#853): the bridge answers unknown methods with METHOD_NOT_FOUND and
+ * schema-invalid params with INVALID_PARAMS instead of dropping them.
+ */
+const piCommandMethodValues = piCommandSchema.options.map(
+  (option) => option.shape.method.value,
+);
+
+type DecodedPiBridgeRequest =
+  | { kind: "request"; request: PiCommand & { id: string | number } }
+  | { kind: "unknown-method"; id: string | number; method: string }
+  | {
+      kind: "invalid-params";
+      id: string | number;
+      method: string;
+      issues: string;
+    }
+  | { kind: "ignored" };
+
+function decodePiJsonRpcRequest(raw: unknown): DecodedPiBridgeRequest {
+  const envelope = bridgeRequestEnvelopeSchema.safeParse(raw);
+  if (!envelope.success) {
+    return { kind: "ignored" };
+  }
 
   const command = piCommandSchema.safeParse({
     method: envelope.data.method,
     params: envelope.data.params ?? {},
   });
-  if (!command.success) return null;
-
-  return { ...command.data, jsonrpc: "2.0", id: envelope.data.id };
-}
-
-interface JsonRpcResponse {
-  jsonrpc: "2.0";
-  id: string | number;
-  result?: unknown;
-  error?: { code: number; message: string };
-}
-
-interface SdkEventNotification {
-  jsonrpc: "2.0";
-  method: "sdk/message";
-  params: { threadId: string; message: AgentSessionEvent };
+  if (command.success) {
+    return {
+      kind: "request",
+      request: { ...command.data, id: envelope.data.id },
+    };
+  }
+  // Reply, never drop (#853): a silently dropped request is an undebuggable
+  // 30-second timeout on the runtime side.
+  if (
+    !(piCommandMethodValues as readonly string[]).includes(envelope.data.method)
+  ) {
+    return {
+      kind: "unknown-method",
+      id: envelope.data.id,
+      method: envelope.data.method,
+    };
+  }
+  return {
+    kind: "invalid-params",
+    id: envelope.data.id,
+    method: envelope.data.method,
+    issues: command.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; "),
+  };
 }
 
 interface BridgeEventNotification {
   jsonrpc: "2.0";
   method: string;
   params: Record<string, unknown>;
-}
-
-interface PendingToolCall {
-  resolve: (value: { content: string; isError?: boolean }) => void;
 }
 
 interface CurrentThreadSessionArgs {
@@ -273,50 +211,144 @@ interface CreateSessionCallbackArgs {
 interface ThreadSession {
   session: PiSdkSession;
   sessionSerial: number;
-  stopping: boolean;
-  pendingToolCalls: Map<string | number, PendingToolCall>;
-}
-
-interface CloseThreadSessionArgs {
-  message: string;
-  threadId: string;
-}
-
-interface StartPiThreadSessionArgs {
-  id: string | number;
-  params: PiSessionParams;
-  threadId: string;
+  closing: boolean;
+  /** Every session-scoped notification is translated through this. */
+  translator: PiEventTranslator;
+  pendingToolCalls: Map<string | number, PendingBridgeToolCall>;
 }
 
 interface PiThreadStopResult {
   ok: true;
+  providerCheckpointId: string | null;
 }
 
-const sessions = new Map<string, ThreadSession>();
-const closingSessions = new Map<string, Promise<void>>();
+interface PiCommandOkResult {
+  ok: true;
+}
+
 let sessionSerialCounter = 0;
-let toolCallRequestIdCounter = 0;
 
 // Runtime waits on thread/stop until Pi aborts the active operation or this
 // timeout forces disposal. Stop remains a best-effort success boundary.
 const THREAD_STOP_CLOSE_TIMEOUT_MS = 4_000;
 
-function send(
-  msg:
-    | JsonRpcResponse
-    | SdkEventNotification
-    | BridgeEventNotification
-    | BridgeToolCallRequest,
+const { send, sendResult, sendError } = createBridgeIo<
+  BridgeEventNotification | BridgeToolCallRequest
+>({ write: writePiBridgeProtocol });
+
+const {
+  closeThreadSession,
+  closeThreadSessionsGracefully,
+  createForwardToolCall,
+  handleToolCallResponse,
+  sessions,
+} = createBridgeSessionRegistry<ThreadSession, string | undefined>({
+  closeSessionGracefully: (threadSession) =>
+    threadSession.session.closeGracefully(THREAD_STOP_CLOSE_TIMEOUT_MS),
+  getProviderThreadId: (_threadSession, threadId) => threadId,
+  sendToolCall: send,
+});
+
+// ---------------------------------------------------------------------------
+// Thread-event emission
+// ---------------------------------------------------------------------------
+
+/**
+ * Per-process entropy for turn/item id prefixes (#1224): combined with a
+ * per-session serial below, ids never collide across process restarts or
+ * session resumes.
+ */
+const sessionIdEntropyPrefix = `bt${randomUUID().slice(0, 8)}-`;
+let translatorSessionSerial = 0;
+/**
+ * Skill directories latched by the `skills/configure` request. Pi takes
+ * additional skill paths at session construction only, so the payload is
+ * applied to every session started afterwards. `null` means the runtime never
+ * configured skills for this process.
+ */
+let configuredSkillPaths: string[] | null = null;
+const PI_PROVIDER_ID = "pi";
+
+function createSessionTranslator(): PiEventTranslator {
+  translatorSessionSerial += 1;
+  const idPrefix = `${sessionIdEntropyPrefix}${translatorSessionSerial}-`;
+  return createPiEventTranslator({
+    providerId: PI_PROVIDER_ID,
+    turnIdPrefix: idPrefix,
+    itemIdPrefix: idPrefix,
+    synthesizeItemStarted: true,
+  });
+}
+
+function sendThreadEvents(
+  threadId: string,
+  events: readonly ThreadEvent[],
 ): void {
-  writePiBridgeProtocol(JSON.stringify(msg) + "\n");
+  for (const event of events) {
+    send({
+      jsonrpc: "2.0",
+      method: BRIDGE_NOTIFICATION_METHODS.threadEvent,
+      params: { threadId, event },
+    });
+  }
 }
 
-function sendResult(id: string | number, result: unknown): void {
-  send({ jsonrpc: "2.0", id, result });
+/**
+ * The one session-scoped emitter: it runs the pi-flavored notification through
+ * the session translator and emits the finished `ThreadEvent`s as
+ * `thread/event` notifications. The pi-flavored envelope never reaches the
+ * wire — it is only the translator's input vocabulary.
+ */
+function emitForSession(
+  threadSession: ThreadSession,
+  threadId: string,
+  method: string,
+  params: Record<string, unknown>,
+): void {
+  sendThreadEvents(
+    threadId,
+    threadSession.translator.translatePiEvent(
+      { jsonrpc: "2.0", method, params },
+      { threadId },
+    ),
+  );
 }
 
-function sendError(id: string | number, code: number, message: string): void {
-  send({ jsonrpc: "2.0", id, error: { code, message } });
+/**
+ * A session announces identity before any `thread/event`; pi's provider
+ * identity is the bb threadId and pi sessions always persist to a session
+ * file, so every session is restorable.
+ */
+function sendThreadIdentity(threadId: string): void {
+  send({
+    jsonrpc: "2.0",
+    method: BRIDGE_NOTIFICATION_METHODS.threadIdentity,
+    params: { threadId, providerThreadId: threadId, sessionRestorable: true },
+  });
+}
+
+function sendSessionScopedError(threadId: string, message: string): void {
+  send({
+    jsonrpc: "2.0",
+    method: BRIDGE_NOTIFICATION_METHODS.error,
+    params: { threadId, providerThreadId: threadId, message },
+  });
+}
+
+function emitSessionError(
+  threadSession: ThreadSession,
+  threadId: string,
+  message: string,
+): void {
+  // Settle any open translator turn first: every accepted turn reaches
+  // exactly one terminal state, and settlement events precede the error
+  // signal. Without an open turn the error stays a runtime notification —
+  // translating it would fabricate a failed turn bb never accepted.
+  const state = threadSession.translator.resolveState({ threadId });
+  if (state.currentTurnId !== undefined) {
+    emitForSession(threadSession, threadId, "error", { threadId, message });
+  }
+  sendSessionScopedError(threadId, message);
 }
 
 function toContextWindowUsagePayload(
@@ -347,13 +379,9 @@ function emitContextWindowUsage(threadId: string): void {
     return;
   }
 
-  send({
-    jsonrpc: "2.0",
-    method: "thread/contextWindowUsage/updated",
-    params: {
-      threadId,
-      contextWindowUsage,
-    },
+  emitForSession(threadSession, threadId, "thread/contextWindowUsage/updated", {
+    threadId,
+    contextWindowUsage,
   });
 }
 
@@ -367,10 +395,10 @@ function getCurrentThreadSession(
 ): ThreadSession | undefined {
   const threadSession = sessions.get(args.threadId);
   // Runtime treats stop as a terminal boundary for pending acks and active turn
-  // state, so callbacks from a stopping session must not leak stale SDK events.
+  // state, so callbacks from a closing session must not leak stale SDK events.
   if (
     !threadSession ||
-    threadSession.stopping ||
+    threadSession.closing ||
     threadSession.sessionSerial !== args.sessionSerial
   ) {
     return undefined;
@@ -394,12 +422,18 @@ function createOnPiEvent(
       threadId: args.threadId,
     });
     if (!threadSession) return;
-    send({
-      jsonrpc: "2.0",
-      method: "sdk/message",
-      params: { threadId: args.threadId, message: event },
+    const providerCheckpointId =
+      event.type === "agent_end"
+        ? threadSession.session.getProviderCheckpointId()
+        : undefined;
+    emitForSession(threadSession, args.threadId, "sdk/message", {
+      threadId: args.threadId,
+      message:
+        providerCheckpointId === undefined
+          ? event
+          : { ...event, providerCheckpointId },
     });
-    if (event.type === "agent_end") {
+    if (event.type === "agent_end" || event.type === "compaction_end") {
       emitContextWindowUsage(args.threadId);
     }
   };
@@ -409,150 +443,80 @@ function createOnSessionDone(
   args: CreateSessionCallbackArgs,
 ): (error?: unknown) => void {
   return (error?: unknown) => {
-    if (!error) return;
-    const threadSession = getCurrentThreadSession({
-      sessionSerial: args.sessionSerial,
+    if (error) {
+      reportSessionError({ ...args, error });
+      return;
+    }
+    if (!getCurrentThreadSession(args)) {
+      return;
+    }
+    void closeThreadSession({
+      message:
+        "Pi extension requested thread shutdown while tool call was pending",
       threadId: args.threadId,
-    });
-    if (!threadSession) return;
-
-    const message = error instanceof Error ? error.message : String(error);
-
-    send({
-      jsonrpc: "2.0",
-      method: "error",
-      params: { threadId: args.threadId, message },
+    }).catch((shutdownError: unknown) => {
+      const message =
+        shutdownError instanceof Error
+          ? shutdownError.message
+          : String(shutdownError);
+      sendSessionScopedError(args.threadId, message);
     });
   };
 }
 
-function createForwardToolCall(threadId: string): ToolCallForwarder {
-  return (toolName, args) => {
-    return new Promise<{ content: string; isError?: boolean }>((resolve) => {
-      const threadSession = sessions.get(threadId);
-      if (!threadSession || threadSession.stopping) {
-        resolve({ content: "Thread session not found", isError: true });
-        return;
-      }
-      toolCallRequestIdCounter += 1;
-      const requestId = toolCallRequestIdCounter;
-      threadSession.pendingToolCalls.set(requestId, { resolve });
-      send({
-        jsonrpc: "2.0",
-        id: requestId,
-        method: "item/tool/call",
-        params: {
-          threadId,
-          providerThreadId: threadId,
-          turnId: null,
-          callId: `call-${requestId}`,
-          tool: toolName,
-          arguments: args,
-        },
-      });
-    });
-  };
-}
-
-function findSessionByPendingToolCall(
-  id: string | number,
-): ThreadSession | undefined {
-  for (const session of sessions.values()) {
-    if (session.pendingToolCalls.has(id)) return session;
-  }
-  return undefined;
-}
-
-function resolvePendingToolCalls(
-  threadSession: ThreadSession,
-  message: string,
-): void {
-  for (const [requestId, pending] of threadSession.pendingToolCalls) {
-    threadSession.pendingToolCalls.delete(requestId);
-    pending.resolve({ content: message, isError: true });
-  }
-}
-
-async function closeThreadSession(args: CloseThreadSessionArgs): Promise<void> {
-  const existingClose = closingSessions.get(args.threadId);
-  if (existingClose) {
-    await existingClose;
-    return;
-  }
-
-  const threadSession = sessions.get(args.threadId);
+function reportPromptSettled(args: {
+  error?: unknown;
+  sessionSerial: number;
+  threadId: string;
+}): void {
+  const threadSession = getCurrentThreadSession(args);
   if (!threadSession) {
     return;
   }
-
-  threadSession.stopping = true;
-  resolvePendingToolCalls(threadSession, args.message);
-  const closePromise = (async () => {
-    await threadSession.session.closeGracefully(THREAD_STOP_CLOSE_TIMEOUT_MS);
-  })().finally(() => {
-    if (sessions.get(args.threadId) === threadSession) {
-      sessions.delete(args.threadId);
-    }
-    closingSessions.delete(args.threadId);
+  const errorMessage =
+    args.error === undefined
+      ? undefined
+      : args.error instanceof Error
+        ? args.error.message
+        : String(args.error);
+  emitForSession(threadSession, args.threadId, "pi/prompt/settled", {
+    threadId: args.threadId,
+    status: errorMessage === undefined ? "completed" : "failed",
+    ...(errorMessage !== undefined ? { error: errorMessage } : {}),
   });
-  closingSessions.set(args.threadId, closePromise);
-  await closePromise;
 }
 
-async function closeThreadSessionsGracefully(message: string): Promise<void> {
-  await Promise.all(
-    Array.from(sessions.keys()).map((threadId) =>
-      closeThreadSession({ message, threadId }),
-    ),
-  );
-}
+function reportSessionError(
+  args: CreateSessionCallbackArgs & { error: unknown },
+): void {
+  const threadSession = getCurrentThreadSession({
+    sessionSerial: args.sessionSerial,
+    threadId: args.threadId,
+  });
+  if (!threadSession) return;
 
-function extractEnvOverrides(
-  config: Record<string, unknown> | undefined,
-): ShellEnvOverrides {
-  const envOverrides: ShellEnvOverrides = {};
-  if (config) {
-    for (const [key, value] of Object.entries(config)) {
-      if (
-        key.startsWith("shell_environment_policy.set.") &&
-        typeof value === "string"
-      ) {
-        const envVar = key.slice("shell_environment_policy.set.".length);
-        envOverrides[envVar] = value;
-      }
-    }
-  }
-  return envOverrides;
-}
+  const message =
+    args.error instanceof Error ? args.error.message : String(args.error);
 
-function normalizeShellEnvOverrides(
-  shellEnvOverrides: ShellEnvOverrides,
-): ShellEnvOverrides | undefined {
-  return Object.keys(shellEnvOverrides).length > 0
-    ? shellEnvOverrides
-    : undefined;
+  emitSessionError(threadSession, args.threadId, message);
 }
 
 function buildSessionOptions(
   args: BuildPiSessionOptionsArgs,
 ): PiSdkSessionOptions {
-  const shellEnvOverrides = normalizeShellEnvOverrides(args.shellEnvOverrides);
-  const sessionFilePath = resolvePiSessionFilePath({
-    env: process.env,
-    sessionPath: args.params.sessionPath,
-    threadId: args.threadId,
-  });
-
   return {
     cwd: args.params.cwd,
     model: args.params.model,
-    sessionFilePath,
+    sessionFilePath: resolvePiSessionFilePath({
+      env: process.env,
+      threadId: args.threadId,
+    }),
     systemPrompt: args.params.baseInstructions,
     appendSystemPrompt: args.params.appendSystemPrompt,
+    shellEnvOverrides: args.params.shellEnvOverrides,
     ...(args.params.additionalSkillPaths
-      ? { additionalSkillPaths: args.params.additionalSkillPaths }
+      ? { additionalSkillPaths: [...args.params.additionalSkillPaths] }
       : {}),
-    ...(shellEnvOverrides ? { shellEnvOverrides } : {}),
     ...(args.params.thinkingLevel
       ? { thinkingLevel: args.params.thinkingLevel }
       : {}),
@@ -561,13 +525,13 @@ function buildSessionOptions(
 
 function applyDynamicTools(
   sessionOptions: PiSdkSessionOptions,
-  dynamicTools: DynamicToolDefinition[] | undefined,
+  dynamicTools: readonly DynamicToolDefinition[] | undefined,
   threadId: string,
 ): void {
   if (dynamicTools && dynamicTools.length > 0) {
     sessionOptions.customTools = buildDynamicTools(
       dynamicTools,
-      createForwardToolCall(threadId),
+      createForwardToolCall(() => threadId),
     );
   }
 }
@@ -577,69 +541,92 @@ async function handleRequest(
 ): Promise<void> {
   switch (request.method) {
     case "initialize":
-      sendResult(request.id, { ok: true });
+      // The canonical handshake (@bb/provider-bridge-protocol): the bridge
+      // reports the session-behavior facts its own code implements.
+      // sessionRestore is true — every pi session persists to a session file
+      // resolved from the thread id, and thread/resume reopens it. fork is
+      // "checkpoint" — thread/fork accepts providerCheckpointId and
+      // materializes the source history up to that entry
+      // (SessionManager.createBranchedSession).
+      // Typed so a capability rename cannot silently degrade this bridge:
+      // an unrenamed key would be missing from InitializeResult, not
+      // defaulted false.
+      const result: InitializeResult = {
+        protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
+        capabilities: {
+          sessionRestore: true,
+          threadArchive: false,
+          threadRename: false,
+          threadGoalClear: false,
+          fork: "checkpoint",
+          approvalEnforcedBy: "runtime",
+        },
+      };
+      sendResult(request.id, result);
       break;
     case "model/list":
+      // Pi model listing needs no launch spec, only the cwd whose project
+      // configuration decides which providers are configured.
       await handleModelList(request.id, request.params);
       break;
+    // Pi's provider identity is the bb threadId (the canonical
+    // providerThreadId equals it for sessions this bridge minted), so a resume
+    // is a start that reopens the deterministic session file for that id.
     case "thread/start":
-      await handleThreadStart(request.id, request.params);
-      break;
     case "thread/resume":
-      await handleThreadResume(request.id, request.params);
+      await handleThreadConstruction(
+        request.id,
+        request.params.threadId,
+        toPiSessionParams(request.params),
+      );
       break;
     case "thread/fork":
+      // Pi supports checkpoint forks natively.
       await handleThreadFork(request.id, request.params);
       break;
     case "turn/start":
-      await handleTurnStart(request.id, request.params);
+      handleTurnStart(request.id, request.params);
       break;
     case "turn/steer":
       await handleTurnSteer(request.id, request.params);
       break;
     case "thread/stop":
-      sendResult(request.id, await handleThreadStop(request.params));
+      await handleThreadStop(request.id, request.params);
+      break;
+    case "thread/discard":
+      sendResult(request.id, await handleThreadDiscard(request.params));
+      break;
+    case "skills/configure":
+      // Pi loads staged skill roots as additional skill paths, read once when
+      // a session is constructed, so the payload is latched here and applied
+      // to every session started afterwards.
+      configuredSkillPaths = request.params.roots.map((root) => root.path);
+      sendResult(request.id, { ok: true });
       break;
   }
 }
 
-type ThreadStartParams = Extract<
-  PiCommand,
-  { method: "thread/start" }
->["params"];
-type ThreadResumeParams = Extract<
-  PiCommand,
-  { method: "thread/resume" }
->["params"];
-type ThreadForkParams = Extract<PiCommand, { method: "thread/fork" }>["params"];
-type TurnStartParams = Extract<PiCommand, { method: "turn/start" }>["params"];
-type TurnSteerParams = Extract<PiCommand, { method: "turn/steer" }>["params"];
-type ThreadStopParams = Extract<PiCommand, { method: "thread/stop" }>["params"];
-type PiSessionParams =
-  | ThreadStartParams
-  | ThreadResumeParams
-  | ThreadForkParams;
+type ThreadForkParams = z.infer<typeof threadForkParamsSchema>;
+type TurnStartParams = z.infer<typeof turnStartParamsSchema>;
+type TurnSteerParams = z.infer<typeof turnSteerParamsSchema>;
+type ThreadStopParams = z.infer<typeof threadStopParamsSchema>;
+type ThreadRefParams = z.infer<typeof threadDiscardParamsSchema>;
 
-function buildPiSessionParams(
-  params: PiSessionParams,
-): BuildPiSessionOptionsParams {
-  return {
-    ...(params.additionalSkillPaths && params.additionalSkillPaths.length > 0
-      ? { additionalSkillPaths: [...params.additionalSkillPaths] }
-      : {}),
+/**
+ * The session-construction fields every constructing method carries, mapped
+ * onto pi session params with this process's latched skill paths.
+ */
+function toPiSessionParams(
+  params: z.infer<typeof threadStartParamsSchema>,
+): PiSessionParams {
+  return buildPiSessionParams({
+    threadId: params.threadId,
     cwd: params.cwd,
-    ...(params.model ? { model: params.model } : {}),
-    ...("sessionPath" in params && params.sessionPath
-      ? { sessionPath: params.sessionPath }
-      : {}),
-    ...(params.baseInstructions
-      ? { baseInstructions: params.baseInstructions }
-      : {}),
-    ...(params.appendSystemPrompt
-      ? { appendSystemPrompt: params.appendSystemPrompt }
-      : {}),
-    ...(params.reasoningLevel ? { thinkingLevel: params.reasoningLevel } : {}),
-  };
+    options: params.options,
+    instructionMode: params.instructionMode,
+    dynamicTools: params.dynamicTools,
+    additionalSkillPaths: configuredSkillPaths ?? undefined,
+  });
 }
 
 async function handleModelList(
@@ -657,11 +644,10 @@ async function handleModelList(
   }
 }
 
-async function startPiThreadSession({
-  id,
-  params,
-  threadId,
-}: StartPiThreadSessionArgs): Promise<void> {
+async function startPiThreadSession(
+  threadId: string,
+  params: PiSessionParams,
+): Promise<void> {
   // Stop existing session for this thread if any
   const existing = sessions.get(threadId);
   if (existing) {
@@ -671,12 +657,7 @@ async function startPiThreadSession({
     });
   }
 
-  const shellEnvOverrides = extractEnvOverrides(params.config);
-  const sessionOptions = buildSessionOptions({
-    params: buildPiSessionParams(params),
-    shellEnvOverrides,
-    threadId,
-  });
+  const sessionOptions = buildSessionOptions({ params, threadId });
   applyDynamicTools(sessionOptions, params.dynamicTools, threadId);
 
   const sessionSerial = nextSessionSerial();
@@ -689,7 +670,8 @@ async function startPiThreadSession({
   const threadSession: ThreadSession = {
     session,
     sessionSerial,
-    stopping: false,
+    closing: false,
+    translator: createSessionTranslator(),
     pendingToolCalls: new Map(),
   };
   sessions.set(threadId, threadSession);
@@ -700,28 +682,26 @@ async function startPiThreadSession({
     removeThreadSessionIfCurrent({ sessionSerial, threadId });
     throw error;
   }
-
-  sendResult(id, { threadId });
 }
 
-async function handleThreadStart(
-  id: string | number,
-  params: ThreadStartParams,
-): Promise<void> {
-  const threadId = params.threadId ?? `pi-${Date.now()}`;
-  await startPiThreadSession({ id, params, threadId });
-  send({
-    jsonrpc: "2.0",
-    method: "thread/identity",
-    params: { threadId, providerThreadId: threadId },
-  });
+/**
+ * Announce the constructed session. Pi has no separately minted session id:
+ * its provider identity is the BB thread id. The result returns that identity
+ * synchronously so callers do not have to race the thread/identity
+ * notification.
+ */
+function sendThreadSessionResult(id: string | number, threadId: string): void {
+  sendThreadIdentity(threadId);
+  sendResult(id, { providerThreadId: threadId, sessionRestorable: true });
 }
 
-async function handleThreadResume(
+async function handleThreadConstruction(
   id: string | number,
-  params: ThreadResumeParams,
+  threadId: string,
+  params: PiSessionParams,
 ): Promise<void> {
-  await startPiThreadSession({ id, params, threadId: params.threadId });
+  await startPiThreadSession(threadId, params);
+  sendThreadSessionResult(id, threadId);
 }
 
 // Pi keeps no provider-minted session id: provider identity == bb threadId, and
@@ -757,12 +737,18 @@ async function handleThreadFork(
   });
 
   const bridgeSessionDir = resolvePiBridgeSessionDir({ env: process.env });
-  const forked = SessionManager.forkFrom(
-    sourceSessionFile,
-    params.cwd,
-    bridgeSessionDir,
-  );
-  const forkedFile = forked.getSessionFile();
+  const forkedFile =
+    params.sourceProviderCheckpointId === undefined
+      ? SessionManager.forkFrom(
+          sourceSessionFile,
+          params.cwd,
+          bridgeSessionDir,
+        ).getSessionFile()
+      : SessionManager.open(
+          sourceSessionFile,
+          bridgeSessionDir,
+          params.cwd,
+        ).createBranchedSession(params.sourceProviderCheckpointId);
   if (!forkedFile) {
     sendError(id, -32000, "Cannot fork: forked pi session was not persisted");
     return;
@@ -785,34 +771,119 @@ async function handleThreadFork(
     return;
   }
 
-  await startPiThreadSession({ id, params, threadId: params.threadId });
-  send({
-    jsonrpc: "2.0",
-    method: "thread/identity",
-    params: { threadId: params.threadId, providerThreadId: params.threadId },
+  await handleThreadConstruction(
+    id,
+    params.threadId,
+    toPiSessionParams(params),
+  );
+}
+
+function startPiPrompt(
+  threadSession: ThreadSession,
+  threadId: string,
+  text: string,
+  images: ImageContent[],
+): void {
+  void threadSession.session
+    .prompt(text, images.length > 0 ? images : undefined)
+    .then(
+      () =>
+        reportPromptSettled({
+          sessionSerial: threadSession.sessionSerial,
+          threadId,
+        }),
+      (error: unknown) =>
+        reportPromptSettled({
+          error,
+          sessionSerial: threadSession.sessionSerial,
+          threadId,
+        }),
+    );
+}
+
+/**
+ * Manual compaction travels the prompt path: bb's compact affordance sends a
+ * standalone builtin `/compact` mention as turn input. Pi's own `/compact`
+ * slash command belongs to its interactive mode, so the bridge runs the SDK
+ * compaction directly; the resulting `compaction_start`/`compaction_end`
+ * events carry the turn. The settle report is the fallback that closes the
+ * requested turn when pi refuses to compact and emits no events at all.
+ */
+function startPiCompaction(
+  threadSession: ThreadSession,
+  threadId: string,
+): void {
+  void threadSession.session.compact().then(
+    () =>
+      reportPromptSettled({
+        sessionSerial: threadSession.sessionSerial,
+        threadId,
+      }),
+    (error: unknown) =>
+      reportPromptSettled({
+        error,
+        sessionSerial: threadSession.sessionSerial,
+        threadId,
+      }),
+  );
+}
+
+/**
+ * Accepted-input correlation (turn/input/accepted): queue onto the translator
+ * so its onTurnStart drains it into the opening turn; a still-open translator
+ * turn gets the event immediately instead.
+ */
+function recordAcceptedTurnInput(
+  threadSession: ThreadSession,
+  params: TurnStartParams,
+): void {
+  const state = threadSession.translator.resolveState({
+    threadId: params.threadId,
+  });
+  if (state.currentTurnId !== undefined) {
+    sendThreadEvents(
+      params.threadId,
+      buildAcceptedUserMessageEvent({
+        clientRequestId: params.clientRequestId,
+        providerThreadId: params.providerThreadId,
+        threadId: params.threadId,
+        turnId: state.currentTurnId,
+      }),
+    );
+    return;
+  }
+  queueAcceptedUserMessage({
+    clientRequestId: params.clientRequestId,
+    state,
   });
 }
 
-async function handleTurnStart(
-  id: string | number,
-  params: TurnStartParams,
-): Promise<void> {
+function handleTurnStart(id: string | number, params: TurnStartParams): void {
+  // Requests resolve the session by bb threadId — pi's stable session handle.
   const threadSession = sessions.get(params.threadId);
-  if (!threadSession || threadSession.stopping) {
+  if (!threadSession || threadSession.closing) {
     sendError(id, -32000, "No active pi session");
+    return;
+  }
+
+  // A standalone builtin `/compact` mention is bb's manual-compaction request,
+  // not model input. Prompting with the literal text would make the model talk
+  // about compaction while the context keeps growing.
+  if (isStandaloneBuiltinCompactCommand(params.input)) {
+    recordAcceptedTurnInput(threadSession, params);
+    startPiCompaction(threadSession, params.threadId);
+    sendResult(id, { threadId: params.threadId });
     return;
   }
 
   const { text, images } = extractInput(params.input);
   if (!text) {
-    sendError(id, -32602, "Missing input text");
+    sendError(id, BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS, "Missing input text");
     return;
   }
 
-  void threadSession.session.prompt(
-    text,
-    images.length > 0 ? images : undefined,
-  );
+  recordAcceptedTurnInput(threadSession, params);
+  startPiPrompt(threadSession, params.threadId, text, images);
   sendResult(id, { threadId: params.threadId });
 }
 
@@ -821,14 +892,19 @@ async function handleTurnSteer(
   params: TurnSteerParams,
 ): Promise<void> {
   const threadSession = sessions.get(params.threadId);
-  if (!threadSession || threadSession.stopping) {
+  if (!threadSession || threadSession.closing) {
     sendError(id, -32000, "No active pi session");
     return;
   }
 
   const { text, images } = extractInput(params.input);
   if (!text) {
-    sendError(id, -32602, "Missing input text");
+    sendError(id, BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS, "Missing input text");
+    return;
+  }
+
+  if (threadSession.session.getIsCompacting()) {
+    sendError(id, -32000, "Cannot steer while context compaction is active");
     return;
   }
 
@@ -837,6 +913,17 @@ async function handleTurnSteer(
       text,
       images.length > 0 ? images : undefined,
     );
+    // A steer joins the active turn; its acceptance is emitted only once the
+    // SDK actually accepted the queued input, against the expected turn id.
+    sendThreadEvents(
+      params.threadId,
+      buildAcceptedUserMessageEvent({
+        clientRequestId: params.clientRequestId,
+        providerThreadId: params.providerThreadId,
+        threadId: params.threadId,
+        turnId: params.expectedTurnId,
+      }),
+    );
     sendResult(id, { threadId: params.threadId });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -844,38 +931,70 @@ async function handleTurnSteer(
   }
 }
 
-async function handleThreadStop(
-  params: ThreadStopParams,
+async function closePiThreadSession(
+  threadId: string,
 ): Promise<PiThreadStopResult> {
+  const providerCheckpointId =
+    (await closeThreadSession({
+      message: "Pi thread stopped while tool call was pending",
+      threadId,
+    })) ?? null;
+  return { ok: true, providerCheckpointId };
+}
+
+async function handleThreadStop(
+  id: string | number,
+  params: ThreadStopParams,
+): Promise<void> {
+  const threadSession = sessions.get(params.threadId);
+  if (
+    params.intent === "interrupt" &&
+    threadSession !== undefined &&
+    !threadSession.closing
+  ) {
+    // An interrupt settles the active turn as interrupted before teardown;
+    // the SDK session is detached on close, so no further events flow.
+    const state = threadSession.translator.resolveState({
+      threadId: params.threadId,
+    });
+    if (state.currentTurnId !== undefined) {
+      sendThreadEvents(params.threadId, [
+        {
+          type: "turn/completed",
+          threadId: UNSTAMPED_THREAD_ID,
+          providerThreadId: "",
+          scope: turnScope(state.currentTurnId),
+          status: "interrupted",
+        },
+      ]);
+      threadSession.translator.turnState.finishTurn({
+        state,
+        threadId: params.threadId,
+      });
+    }
+  }
+  // A release detaches the idle session and must not fabricate an
+  // interruption (#1584): the close path emits no turn events.
+  sendResult(id, await closePiThreadSession(params.threadId));
+}
+
+async function handleThreadDiscard(
+  params: ThreadRefParams,
+): Promise<PiCommandOkResult> {
   await closeThreadSession({
-    message: "Pi thread stopped while tool call was pending",
+    message: "Pi staged thread discarded while tool call was pending",
     threadId: params.threadId,
   });
+  rmSync(
+    resolvePiSessionFilePath({ env: process.env, threadId: params.threadId }),
+    { force: true },
+  );
   return { ok: true };
 }
 
 interface ExtractedInput {
   text?: string;
   images: ImageContent[];
-}
-
-function mimeTypeFromExtension(filePath: string): string {
-  const ext = extname(filePath).toLowerCase();
-  switch (ext) {
-    case ".png":
-      return "image/png";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".gif":
-      return "image/gif";
-    case ".webp":
-      return "image/webp";
-    case ".svg":
-      return "image/svg+xml";
-    default:
-      return "image/png";
-  }
 }
 
 function extractInput(input: unknown): ExtractedInput {
@@ -914,59 +1033,41 @@ function extractInput(input: unknown): ExtractedInput {
   };
 }
 
-export function handleLine(line: string): void {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return;
-  }
-
+function handleParsedMessage(parsed: unknown): void {
   const response = decodeBridgeJsonRpcResponse(parsed);
-  if (response && findSessionByPendingToolCall(response.id)) {
-    const threadSession = findSessionByPendingToolCall(response.id)!;
-    const pending = threadSession.pendingToolCalls.get(response.id)!;
-    threadSession.pendingToolCalls.delete(response.id);
-    if ("error" in response) {
-      pending.resolve({
-        content: response.error.message ?? "Tool call failed",
-        isError: true,
-      });
-    } else {
-      pending.resolve(decodeToolCallResponsePayload(response.result));
-    }
+  if (response && handleToolCallResponse(response)) {
     return;
   }
 
-  const request = decodePiJsonRpcRequest(parsed);
-  if (!request) return;
-  void handleRequest(request).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    sendError(request.id, -32000, message);
-  });
-}
-
-function isMainModule(): boolean {
-  const entryPoint = process.argv[1];
-  if (entryPoint === undefined) return false;
-  try {
-    return (
-      realpathSync(fileURLToPath(import.meta.url)) ===
-      realpathSync(resolve(entryPoint))
-    );
-  } catch {
-    return false;
+  const decoded = decodePiJsonRpcRequest(parsed);
+  if (decoded.kind === "ignored") {
+    return;
   }
+  if (decoded.kind === "unknown-method") {
+    sendError(
+      decoded.id,
+      BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND,
+      `Unknown method "${decoded.method}"`,
+    );
+    return;
+  }
+  if (decoded.kind === "invalid-params") {
+    sendError(
+      decoded.id,
+      BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
+      `Invalid params for "${decoded.method}": ${decoded.issues}`,
+    );
+    return;
+  }
+  runBridgeRequest({ request: decoded.request, handleRequest, sendError });
 }
 
-if (isMainModule()) {
-  takeOverPiBridgeStdout();
-  const rl = createInterface({ input: process.stdin, terminal: false });
-  rl.on("line", handleLine);
-  rl.on("close", () => {
+export const handleLine = createBridgeLineHandler({ handleParsedMessage });
+
+export const experimental_providerBridge = experimental_defineProviderBridge({
+  handleLine,
+  start: takeOverPiBridgeStdout,
+  onClose: () => {
     // Stdin close is a process shutdown boundary; wait briefly for per-thread
     // abort/dispose so SDK work does not continue while the bridge exits.
     void closeThreadSessionsGracefully(
@@ -974,5 +1075,5 @@ if (isMainModule()) {
     ).finally(() => {
       process.exit(0);
     });
-  });
-}
+  },
+});

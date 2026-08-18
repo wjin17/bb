@@ -1,9 +1,7 @@
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -13,7 +11,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvent } from "@bb/domain";
 import type { HostDaemonAcpLaunchSpec } from "@bb/host-daemon-contract";
-import { createCodexProviderAdapter } from "./codex/adapter.js";
 import { createAgentRuntimeWithAdapters } from "./runtime.js";
 import { fakeProviderScriptPath } from "./test/index.js";
 import {
@@ -22,20 +19,12 @@ import {
   waitForRuntimeThreadEvent,
   waitForThreadTurnStarted,
 } from "./test/runtime-test-harness.js";
-import type { AgentRuntime, AgentRuntimeExecutionOptions } from "./types.js";
-
-interface RuntimeLinkedWorktreeFixture {
-  expectedWritableRoots: string[];
-  workspacePath: string;
-}
-
-interface CreateRuntimeLinkedWorktreeFixtureArgs {
-  rootPath: string;
-}
+import type { AgentRuntime, AgentRuntimeBridgeLaunch } from "./types.js";
 
 type RuntimeEventHandler = (event: ThreadEvent) => void;
 
 interface CreateContractRuntimeArgs {
+  adapterId?: string;
   onEvent?: RuntimeEventHandler;
   scriptPath: string;
   workspacePath: string;
@@ -51,6 +40,22 @@ interface WriteArchiveProviderScriptArgs {
 const missingProviderThreadId = "t-missing";
 const missingProviderThreadIdError =
   /No provider thread id available for t-missing/;
+const bridgeLaunch: AgentRuntimeBridgeLaunch = {
+  pluginId: "provider-fixture",
+  dataDir: "/data/plugins/provider-fixture/bridge-data",
+  source: {
+    kind: "artifact",
+    digest: "b".repeat(64),
+    artifactPath: "/tmp/graduated-provider-bridge.mjs",
+  },
+  capabilities: {
+    supportsServiceTier: false,
+    permissionModes: ["full"],
+    supportsThreadArchive: true,
+    supportsThreadRename: false,
+    fork: "none",
+  },
+};
 const acpLaunchSpec: HostDaemonAcpLaunchSpec = {
   displayName: "Custom ACP",
   command: "custom-agent",
@@ -66,7 +71,12 @@ function createContractRuntime(args: CreateContractRuntimeArgs): AgentRuntime {
       contentItems: [{ type: "inputText", text: "ok" }],
       success: true,
     }),
-    adapterFactory: () => createFakeAdapter(args.scriptPath),
+    adapterFactory: () => {
+      const adapter = createFakeAdapter(args.scriptPath);
+      return args.adapterId === undefined
+        ? adapter
+        : { ...adapter, id: args.adapterId };
+    },
   });
 }
 
@@ -168,38 +178,6 @@ rl.on("line", (line) => {
   );
 }
 
-function createRuntimeLinkedWorktreeFixture(
-  args: CreateRuntimeLinkedWorktreeFixtureArgs,
-): RuntimeLinkedWorktreeFixture {
-  const rootPath = realpathSync.native(args.rootPath);
-  const workspacePath = join(rootPath, "worktree");
-  const commonDir = join(rootPath, "repo.git");
-  const gitDir = join(commonDir, "worktrees", "bb1");
-  const headRef = "refs/heads/bb/probe";
-  const headRefParent = join(commonDir, "refs", "heads", "bb");
-  const headLogParent = join(commonDir, "logs", "refs", "heads", "bb");
-
-  mkdirSync(workspacePath, { recursive: true });
-  mkdirSync(gitDir, { recursive: true });
-  mkdirSync(join(commonDir, "objects"), { recursive: true });
-  mkdirSync(headRefParent, { recursive: true });
-  mkdirSync(headLogParent, { recursive: true });
-  writeFileSync(join(workspacePath, ".git"), `gitdir: ${gitDir}\n`);
-  writeFileSync(join(gitDir, "gitdir"), `${join(workspacePath, ".git")}\n`);
-  writeFileSync(join(gitDir, "commondir"), "../..\n");
-  writeFileSync(join(gitDir, "HEAD"), `ref: ${headRef}\n`);
-
-  return {
-    expectedWritableRoots: [
-      gitDir,
-      join(commonDir, "objects"),
-      headRefParent,
-      headLogParent,
-    ],
-    workspacePath,
-  };
-}
-
 describe("createAgentRuntime command contracts", () => {
   let tmpDir: string;
   let scriptPath: string;
@@ -294,6 +272,46 @@ describe("createAgentRuntime command contracts", () => {
     // Spawns the fake ACP agent three times (model list now adds a discovery
     // session), so allow extra headroom over the 5s default on slower CI.
   }, 30000);
+
+  // Archive/unarchive spawn the provider themselves (unarchive always runs on
+  // a fresh provider-maintenance runtime), so a graduated provider only
+  // resolves if the caller's bridge launch reaches adapter construction.
+  it("passes bridge launches to adapter construction for archive and unarchive", async () => {
+    const archiveScriptPath = join(tmpDir, "archive-bridge-launch.cjs");
+    writeArchiveProviderScript(archiveScriptPath, {
+      expectedProviderThreadId: "provider-explicit",
+      threadId: "t-archive-bridge",
+    });
+    const captured: Array<AgentRuntimeBridgeLaunch | undefined> = [];
+    const runtime = createAgentRuntimeWithAdapters({
+      workspacePath: tmpDir,
+      onEvent: () => {},
+      onToolCall: async () => ({
+        contentItems: [{ type: "inputText", text: "ok" }],
+        success: true,
+      }),
+      adapterFactory: (_providerId, options) => {
+        captured.push(options.bridgeLaunch);
+        return createFakeAdapter(archiveScriptPath);
+      },
+    });
+
+    await runtime.archiveThread({
+      bridgeLaunch,
+      threadId: "t-archive-bridge",
+      providerId: "graduated",
+      providerThreadId: "provider-explicit",
+    });
+    await runtime.unarchiveThread({
+      bridgeLaunch,
+      threadId: "t-archive-bridge",
+      providerId: "graduated",
+      providerThreadId: "provider-explicit",
+    });
+    await runtime.shutdown();
+
+    expect(captured).toEqual([bridgeLaunch]);
+  });
 
   it("uses a new provider process cache entry when the acp launch spec changes", async () => {
     const seenModelListMarkers: string[] = [];
@@ -447,24 +465,18 @@ rl.on("line", (line) => {
     }
   });
 
-  it("preserves Codex captured linked-worktree git roots from start to turn/start", async () => {
-    const fixture = createRuntimeLinkedWorktreeFixture({ rootPath: tmpDir });
-    const providerScriptPath = join(tmpDir, "codex-runtime-provider.cjs");
-    const turnStartLogPath = join(tmpDir, "turn-start.json");
-    const workspaceWriteOptions = {
-      ...fullRuntimeOptions,
-      permissionEscalation: "ask",
-      permissionMode: "accept-edits",
-      permissionScope: "workspace",
-      approvalReviewer: "user",
-    } satisfies AgentRuntimeExecutionOptions;
-
+  it("retries a Codex rename while its new rollout file is still empty", async () => {
+    const renameAttemptsPath = join(tmpDir, "rename-attempts.txt");
+    const renameTitlePath = join(tmpDir, "retried-rename-title.txt");
+    const providerScriptPath = join(tmpDir, "codex-rename-retry-provider.cjs");
     writeFileSync(
       providerScriptPath,
       `
 const fs = require("node:fs");
 const readline = require("node:readline");
-const turnStartLogPath = ${JSON.stringify(turnStartLogPath)};
+const renameAttemptsPath = ${JSON.stringify(renameAttemptsPath)};
+const renameTitlePath = ${JSON.stringify(renameTitlePath)};
+let renameAttempts = 0;
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\\n");
@@ -473,178 +485,144 @@ function send(message) {
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const message = JSON.parse(line);
+  const params = message.params ?? {};
   if (message.method === "initialize") {
     send({ jsonrpc: "2.0", id: message.id, result: {} });
     return;
   }
-
-  if (message.method === "account/rateLimits/read") {
-    send({ jsonrpc: "2.0", id: message.id, result: { rateLimits: {} } });
-    return;
-  }
-
   if (message.method === "thread/start") {
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { thread: { id: "codex-thread-runtime" } },
+      result: { providerThreadId: "provider-thread-1" },
     });
     return;
   }
-
-  if (message.method === "turn/start") {
-    fs.writeFileSync(turnStartLogPath, JSON.stringify(message.params), "utf8");
-    send({ jsonrpc: "2.0", id: message.id, result: {} });
-  }
-});
-`,
-      "utf8",
-    );
-
-    const runtime = createAgentRuntimeWithAdapters({
-      workspacePath: fixture.workspacePath,
-      onEvent: () => {},
-      onToolCall: async () => ({
-        contentItems: [{ type: "inputText", text: "ok" }],
-        success: true,
-      }),
-      adapterFactory: (_providerId, options) =>
-        createCodexProviderAdapter({
-          additionalWorkspaceWriteRoots: options.additionalWorkspaceWriteRoots,
-          processArgs: [providerScriptPath],
-          processCommand: "node",
-        }),
-    });
-
-    try {
-      const { providerThreadId } = await runtime.startThread({
-        environmentId: "env-1",
-        options: workspaceWriteOptions,
-        projectId: "p1",
-        providerId: "codex",
-        threadId: "t1",
-      });
-
-      expect(providerThreadId).toBe("codex-thread-runtime");
-
-      await runtime.runTurn({
-        clientRequestId: "creq_222222224p",
-        input: [promptTextInput({ text: "commit" })],
-        options: workspaceWriteOptions,
-        threadId: "t1",
-      });
-
-      expect(JSON.parse(readFileSync(turnStartLogPath, "utf8"))).toMatchObject({
-        sandboxPolicy: {
-          type: "workspaceWrite",
-          writableRoots: fixture.expectedWritableRoots,
+  if (message.method === "thread/name/set") {
+    renameAttempts += 1;
+    fs.writeFileSync(renameAttemptsPath, String(renameAttempts), "utf8");
+    if (renameAttempts === 1) {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: {
+          code: -32603,
+          message:
+            "failed to set thread name: rollout at /tmp/new-rollout.jsonl is empty",
         },
-        threadId: "codex-thread-runtime",
       });
-    } finally {
-      await runtime.shutdown();
+      return;
     }
-  });
-
-  it("keeps Codex automatic review on-request for agent-initiated runtime commands", async () => {
-    const providerScriptPath = join(tmpDir, "codex-auto-review-provider.cjs");
-    const threadStartLogPath = join(tmpDir, "auto-thread-start.json");
-    const turnStartLogPath = join(tmpDir, "auto-turn-start.json");
-    const agentInitiatedOptions = {
-      ...fullRuntimeOptions,
-      approvalReviewer: "automatic",
-      permissionEscalation: "deny",
-      permissionMode: "auto",
-      permissionScope: "workspace",
-    } satisfies AgentRuntimeExecutionOptions;
-
-    writeFileSync(
-      providerScriptPath,
-      `
-const fs = require("node:fs");
-const readline = require("node:readline");
-const threadStartLogPath = ${JSON.stringify(threadStartLogPath)};
-const turnStartLogPath = ${JSON.stringify(turnStartLogPath)};
-
-function send(message) {
-  process.stdout.write(JSON.stringify(message) + "\\n");
-}
-
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  const message = JSON.parse(line);
-  if (message.method === "initialize") {
-    send({ jsonrpc: "2.0", id: message.id, result: {} });
-    return;
-  }
-  if (message.method === "account/rateLimits/read") {
-    send({ jsonrpc: "2.0", id: message.id, result: { rateLimits: {} } });
-    return;
-  }
-  if (message.method === "thread/start") {
-    fs.writeFileSync(threadStartLogPath, JSON.stringify(message.params), "utf8");
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      result: { thread: { id: "codex-auto-review-thread" } },
-    });
-    return;
-  }
-  if (message.method === "turn/start") {
-    fs.writeFileSync(turnStartLogPath, JSON.stringify(message.params), "utf8");
+    fs.writeFileSync(renameTitlePath, params.title, "utf8");
     send({ jsonrpc: "2.0", id: message.id, result: {} });
   }
 });
 `,
       "utf8",
     );
-
-    const runtime = createAgentRuntimeWithAdapters({
+    const runtime = createContractRuntime({
+      adapterId: "codex",
+      scriptPath: providerScriptPath,
       workspacePath: tmpDir,
-      onEvent: () => {},
-      onToolCall: async () => ({
-        contentItems: [{ type: "inputText", text: "ok" }],
-        success: true,
-      }),
-      adapterFactory: () =>
-        createCodexProviderAdapter({
-          additionalWorkspaceWriteRoots: [],
-          processArgs: [providerScriptPath],
-          processCommand: "node",
-        }),
     });
 
     try {
       await runtime.startThread({
         environmentId: "env-1",
-        options: agentInitiatedOptions,
+        threadId: "t1",
         projectId: "p1",
         providerId: "codex",
-        threadId: "t1",
+        options: fullRuntimeOptions,
       });
-      expect(
-        JSON.parse(readFileSync(threadStartLogPath, "utf8")),
-      ).toMatchObject({
-        approvalPolicy: "on-request",
-        approvalsReviewer: "auto_review",
-        sandbox: "workspace-write",
-      });
+      await runtime.renameThread({ threadId: "t1", title: "New Title" });
 
-      await runtime.runTurn({
-        clientRequestId: "creq_222222224v",
-        input: [promptTextInput({ text: "inspect and edit" })],
-        options: agentInitiatedOptions,
-        threadId: "t1",
-      });
-      expect(JSON.parse(readFileSync(turnStartLogPath, "utf8"))).toMatchObject({
-        approvalPolicy: "on-request",
-        approvalsReviewer: "auto_review",
-        sandboxPolicy: { type: "workspaceWrite" },
-      });
+      expect(readFileSync(renameAttemptsPath, "utf8")).toBe("2");
+      expect(readFileSync(renameTitlePath, "utf8")).toBe("[bb] New Title");
     } finally {
       await runtime.shutdown();
     }
   });
+
+  it("stops retrying a Codex rename once its rollout stays empty", async () => {
+    const renameAttemptsPath = join(tmpDir, "exhausted-rename-attempts.txt");
+    const providerScriptPath = join(tmpDir, "codex-rename-empty-provider.cjs");
+    writeFileSync(
+      providerScriptPath,
+      `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const renameAttemptsPath = ${JSON.stringify(renameAttemptsPath)};
+let renameAttempts = 0;
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\\n");
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ jsonrpc: "2.0", id: message.id, result: {} });
+    return;
+  }
+  if (message.method === "thread/start") {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: { providerThreadId: "provider-thread-1" },
+    });
+    return;
+  }
+  if (message.method === "thread/name/set") {
+    renameAttempts += 1;
+    fs.writeFileSync(renameAttemptsPath, String(renameAttempts), "utf8");
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: {
+        code: -32603,
+        message:
+          "failed to set thread name: rollout at /tmp/new-rollout.jsonl is empty",
+      },
+    });
+  }
+});
+`,
+      "utf8",
+    );
+    const runtime = createContractRuntime({
+      adapterId: "codex",
+      scriptPath: providerScriptPath,
+      workspacePath: tmpDir,
+    });
+
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "codex",
+        options: fullRuntimeOptions,
+      });
+
+      await expect(
+        runtime.renameThread({ threadId: "t1", title: "New Title" }),
+      ).rejects.toThrow(/rollout at .+ is empty/i);
+      expect(readFileSync(renameAttemptsPath, "utf8")).toBe("3");
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  // Two Codex tests lived here: one pinning that git writable roots captured
+  // at thread/start survive into a later turn/start sandbox policy, and one
+  // pinning that automatic review stays on-request for agent-initiated
+  // commands. Both drove the legacy codex adapter as a scriptable double and
+  // asserted on the params it planned. With that adapter graduated, the codex
+  // bridge builds those params in its own process, so the invariants are
+  // module-owned rather than runtime-owned: the roots handoff is pinned in
+  // codex/translator.test.ts and the review mapping in
+  // codex/session-params.test.ts.
 
   it("rejects required adapter commands that return no-op plans", async () => {
     const baseAdapter = createFakeAdapter(scriptPath);
@@ -750,7 +728,7 @@ rl.on("line", (line) => {
         ...baseAdapter,
         capabilities: {
           ...baseAdapter.capabilities,
-          supportsRename: false,
+          supportsThreadRename: false,
         },
       }),
     });
@@ -772,9 +750,15 @@ rl.on("line", (line) => {
     { reportedCleared: true, label: "confirms success" },
     { reportedCleared: false, label: "reconciles a stale failure" },
   ])(
-    "$label after Codex persists a delayed Goal clear",
+    // The runtime settles `clearThreadGoal` on the provider's
+    // `thread/goal/cleared` NOTIFICATION, not on the response — a provider can
+    // answer the request before it has persisted the clear. This drove the
+    // legacy codex adapter as a scriptable double until that adapter
+    // graduated; it is a runtime-ordering invariant, not a codex one, so it
+    // now runs on the fake provider adapter.
+    "$label after a provider persists a delayed Goal clear",
     async ({ reportedCleared }) => {
-      const providerScriptPath = join(tmpDir, "codex-goal-clear-provider.cjs");
+      const providerScriptPath = join(tmpDir, "goal-clear-provider.cjs");
       const caseSuffix = reportedCleared ? "success" : "stale-failure";
       const responseMarkerPath = join(
         tmpDir,
@@ -803,15 +787,11 @@ rl.on("line", (line) => {
     send({ jsonrpc: "2.0", id: message.id, result: {} });
     return;
   }
-  if (message.method === "account/rateLimits/read") {
-    send({ jsonrpc: "2.0", id: message.id, result: { rateLimits: {} } });
-    return;
-  }
   if (message.method === "thread/start") {
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { thread: { id: "codex-goal-thread" } },
+      result: { providerThreadId: "goal-thread-1" },
     });
     return;
   }
@@ -830,7 +810,7 @@ rl.on("line", (line) => {
       send({
         jsonrpc: "2.0",
         method: "thread/goal/cleared",
-        params: { threadId: "codex-goal-thread" },
+        params: { threadId: "t-goal", providerThreadId: "goal-thread-1" },
       });
     }, 5);
   }
@@ -846,12 +826,7 @@ rl.on("line", (line) => {
           contentItems: [{ type: "inputText", text: "ok" }],
           success: true,
         }),
-        adapterFactory: () =>
-          createCodexProviderAdapter({
-            additionalWorkspaceWriteRoots: [],
-            processArgs: [providerScriptPath],
-            processCommand: "node",
-          }),
+        adapterFactory: () => createFakeAdapter(providerScriptPath),
       });
 
       try {
@@ -859,7 +834,7 @@ rl.on("line", (line) => {
           environmentId: "env-1",
           threadId: "t-goal",
           projectId: "p1",
-          providerId: "codex",
+          providerId: "fake",
           options: fullRuntimeOptions,
         });
         let settled = false;
@@ -1005,6 +980,129 @@ rl.on("line", (line) => {
     await runtime.shutdown();
   });
 
+  function createArchivedSessionRuntime(extraArgs: string[] = []) {
+    return createAgentRuntimeWithAdapters({
+      workspacePath: tmpDir,
+      onEvent: () => {},
+      onToolCall: async () => ({
+        contentItems: [{ type: "inputText", text: "ok" }],
+        success: true,
+      }),
+      adapterFactory: () => {
+        const adapter = createFakeAdapter(scriptPath);
+        return {
+          ...adapter,
+          id: "codex",
+          process: {
+            ...adapter.process,
+            args: [...adapter.process.args, "--archived-session", ...extraArgs],
+          },
+        };
+      },
+    });
+  }
+
+  it("unarchives Codex sessions before retrying a turn", async () => {
+    const runtime = createArchivedSessionRuntime();
+
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        projectId: "p1",
+        providerId: "codex",
+        threadId: "t-archived",
+        options: fullRuntimeOptions,
+      });
+      await runtime.runTurn({
+        clientRequestId: "creq_222222224u",
+        input: [promptTextInput({ text: "continue" })],
+        options: fullRuntimeOptions,
+        threadId: "t-archived",
+      });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  // The fake keys its archived set on the exact provider thread id it was
+  // asked to unarchive, so a call that succeeds proves bb unarchived the
+  // right session before it retried.
+  it("unarchives Codex sessions before retrying a resume", async () => {
+    const runtime = createArchivedSessionRuntime();
+
+    try {
+      await runtime.resumeThread({
+        environmentId: "env-1",
+        projectId: "p1",
+        providerId: "codex",
+        providerThreadId: "prov-archived-resume",
+        threadId: "t-archived-resume",
+        options: fullRuntimeOptions,
+      });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("unarchives an archived Codex source session before retrying a fork", async () => {
+    const runtime = createArchivedSessionRuntime();
+
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        fork: { sourceProviderThreadId: "prov-archived-source" },
+        projectId: "p1",
+        providerId: "codex",
+        threadId: "t-archived-fork",
+        options: fullRuntimeOptions,
+      });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("reports the archived-session error when unarchiving fails", async () => {
+    const runtime = createArchivedSessionRuntime(["--unarchive-fails"]);
+
+    try {
+      await expect(
+        runtime.resumeThread({
+          environmentId: "env-1",
+          projectId: "p1",
+          providerId: "codex",
+          providerThreadId: "prov-unarchive-fails",
+          threadId: "t-unarchive-fails",
+          options: fullRuntimeOptions,
+        }),
+      ).rejects.toThrow(/is archived/);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  // A provider that dies while bb recovers cannot be unarchived or retried.
+  // The caller must still get the archived-session error, because it names the
+  // session and the CLI command that fixes it. A process-level error such as
+  // `Provider "codex" has exited` tells the user nothing actionable.
+  it("keeps the archived-session error when the provider exits mid-recovery", async () => {
+    const runtime = createArchivedSessionRuntime(["--exit-after-archived"]);
+
+    try {
+      await expect(
+        runtime.resumeThread({
+          environmentId: "env-1",
+          projectId: "p1",
+          providerId: "codex",
+          providerThreadId: "prov-exit-recovery",
+          threadId: "t-exit-recovery",
+          options: fullRuntimeOptions,
+        }),
+      ).rejects.toThrow(/session prov-exit-recovery is archived/);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("rejects turn steer when providerThreadId cannot be resolved", async () => {
     const events: ThreadEvent[] = [];
     const activeTurnScriptPath = join(tmpDir, "active-turn-provider.cjs");
@@ -1127,7 +1225,9 @@ process.on("SIGTERM", () => {
       providerId: "fake",
       options: fullRuntimeOptions,
     });
-    await runtime.stopThread({ threadId: "t1" });
+    await expect(runtime.stopThread({ threadId: "t1" })).resolves.toEqual({
+      providerCheckpointId: null,
+    });
 
     // Even a no-op stop removes the thread from the runtime, so the follow-up
     // turn resumes the provider session first.

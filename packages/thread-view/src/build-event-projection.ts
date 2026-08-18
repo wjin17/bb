@@ -1,5 +1,6 @@
 import type { ThreadEvent } from "@bb/domain";
 import {
+  isBackgroundCommandTaskType,
   LOCAL_WORKFLOW_TASK_TYPE,
   requireThreadEventScopeTurnId,
 } from "@bb/domain";
@@ -48,6 +49,7 @@ import {
 } from "./accepted-client-request-context.js";
 import {
   parseAcceptedSteersFromClientRequest,
+  parseRejectedUsersFromClientRequest,
   parseUsersFromClientRequest,
   parseLegacyUserMessage,
 } from "./user-message-parsing.js";
@@ -83,6 +85,7 @@ import {
   createProjectionState,
   finalizeProjectionState,
   flushProjectionBufferedOutputs,
+  flushProjectionBufferedOutputsAfterTurnCompleted,
   onThreadInterrupted,
   onTurnCompleted,
   onTurnStarted,
@@ -220,6 +223,23 @@ function isDirectBackgroundTaskForCurrentAgent(
   return spawningCall ? spawningCall.parentToolCallId === undefined : true;
 }
 
+function getRootSpawningCallId(
+  message: EventProjectionWorkflowMessage,
+  callMessageById: ReadonlyMap<string, EventProjectionCallMessage>,
+): string | undefined {
+  let callId = message.parentToolCallId;
+  const visited = new Set<string>();
+  while (callId && !visited.has(callId)) {
+    visited.add(callId);
+    const call = callMessageById.get(callId);
+    if (!call?.parentToolCallId) {
+      return callId;
+    }
+    callId = call.parentToolCallId;
+  }
+  return undefined;
+}
+
 function selectActiveBackgroundCommandMessages(
   messages: readonly EventProjectionMessage[],
 ): EventProjectionWorkflowMessage[] {
@@ -227,14 +247,38 @@ function selectActiveBackgroundCommandMessages(
   // the background-activity prompt-box card, independent of the workflow-only
   // banner driven by selectActiveWorkflowMessage.
   const callMessageById = buildCallMessageById(messages);
+  const representedRootCallIds = new Set<string>();
+  for (const message of messages) {
+    if (
+      message.kind === "workflow" &&
+      message.status === "pending" &&
+      !message.skipTranscript &&
+      message.parentToolCallId &&
+      isDirectBackgroundTaskForCurrentAgent(message, callMessageById)
+    ) {
+      representedRootCallIds.add(message.parentToolCallId);
+    }
+  }
   const running: EventProjectionWorkflowMessage[] = [];
   for (const message of messages) {
+    const isDirect =
+      message.kind === "workflow" &&
+      isDirectBackgroundTaskForCurrentAgent(message, callMessageById);
+    const rootSpawningCallId =
+      message.kind === "workflow"
+        ? getRootSpawningCallId(message, callMessageById)
+        : undefined;
+    const isRepresentedByActiveParent =
+      !isDirect &&
+      rootSpawningCallId !== undefined &&
+      representedRootCallIds.has(rootSpawningCallId);
     if (
       message.kind !== "workflow" ||
       message.taskType === LOCAL_WORKFLOW_TASK_TYPE ||
       message.status !== "pending" ||
       message.skipTranscript ||
-      !isDirectBackgroundTaskForCurrentAgent(message, callMessageById)
+      isRepresentedByActiveParent ||
+      (!isDirect && !isBackgroundCommandTaskType(message.taskType))
     ) {
       continue;
     }
@@ -259,6 +303,18 @@ function buildClientTurnRequestById(
     });
   }
   return requestById;
+}
+
+function buildRejectedClientRequestIds(
+  events: ThreadEventWithMeta[],
+): ReadonlySet<string> {
+  const requestIds = new Set<string>();
+  for (const { event } of events) {
+    if (event.type === "client/turn/rejected") {
+      requestIds.add(event.requestId);
+    }
+  }
+  return requestIds;
 }
 
 function buildSelectedStartedTurnIds(
@@ -513,6 +569,7 @@ function buildFlatProjectionData(
     events: orderedEvents,
   });
   const clientRequestById = buildClientTurnRequestById(orderedEvents);
+  const rejectedClientRequestIds = buildRejectedClientRequestIds(orderedEvents);
   const selectedStartedTurnIds = buildSelectedStartedTurnIds(orderedEvents);
   const acceptedRootClientTurnIds = buildAcceptedRootClientTurnIds(
     orderedEvents,
@@ -600,22 +657,27 @@ function buildFlatProjectionData(
 
     if (isTerminalBufferedTextFlushEvent(eventType)) {
       if (decoded.type === "turn/completed") {
+        const completedTurnId = requireThreadEventScopeTurnId({
+          type: decoded.type,
+          scope: decoded.scope,
+        });
         onTurnCompleted({
           completedAt: meta.createdAt,
           state,
-          turnId: requireThreadEventScopeTurnId({
-            type: decoded.type,
-            scope: decoded.scope,
-          }),
+          turnId: completedTurnId,
           status: decoded.status,
         });
+        flushProjectionBufferedOutputsAfterTurnCompleted(
+          state,
+          completedTurnId,
+        );
       } else {
         onThreadInterrupted({
           completedAt: meta.createdAt,
           state,
         });
+        flushProjectionBufferedOutputs(state);
       }
-      flushProjectionBufferedOutputs(state);
     }
 
     if (decoded.type === "turn/input/accepted") {
@@ -635,6 +697,27 @@ function buildFlatProjectionData(
       for (const acceptedSteer of acceptedSteers) {
         appendProjectedUserMessage(state, acceptedSteer);
       }
+      continue;
+    }
+
+    if (decoded.type === "client/turn/rejected") {
+      const clientRequest = clientRequestById.get(decoded.requestId);
+      if (clientRequest) {
+        for (const rejectedMessage of parseRejectedUsersFromClientRequest({
+          decoded: clientRequest.event,
+          meta,
+          options: args.options,
+        })) {
+          appendProjectedUserMessage(state, rejectedMessage);
+        }
+      }
+      continue;
+    }
+
+    if (
+      decoded.type === "client/turn/requested" &&
+      rejectedClientRequestIds.has(decoded.requestId)
+    ) {
       continue;
     }
 
@@ -946,16 +1029,19 @@ function buildDetailedProjection(
     events: args.events,
     messages: args.messages,
   });
-  const semanticProjection = normalizeEventProjection({
-    ...projection,
-    state: {
-      activeThinking: args.activeThinking,
-      activeWorkflows: args.activeWorkflows,
-      activeBackgroundCommands: args.activeBackgroundCommands,
+  const semanticProjection = normalizeEventProjection(
+    {
+      ...projection,
+      state: {
+        activeThinking: args.activeThinking,
+        activeWorkflows: args.activeWorkflows,
+        activeBackgroundCommands: args.activeBackgroundCommands,
+      },
     },
-  }, {
-    contextOnlyToolCallIds: args.contextOnlyToolCallIds,
-  });
+    {
+      contextOnlyToolCallIds: args.contextOnlyToolCallIds,
+    },
+  );
   return applyProjectionTurnMessageDetail(
     semanticProjection,
     args.turnMessageDetail,

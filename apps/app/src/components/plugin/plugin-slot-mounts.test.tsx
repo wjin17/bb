@@ -12,7 +12,12 @@ import {
 import { createStore, Provider } from "jotai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
-import type { PluginComposerApi, PluginThreadPanelProps } from "@bb/plugin-sdk";
+import type {
+  PluginComposerApi,
+  PluginFileOpenerProps,
+  PluginNewThreadPanelProps,
+  PluginThreadPanelProps,
+} from "@get-bb/plugin-sdk";
 import { createPluginPanelFixedPanelTab } from "@/lib/fixed-panel-tabs-state";
 import {
   resetPluginSlotStoreForTest,
@@ -25,14 +30,13 @@ import {
   PLUGIN_PANEL_ROUTE_PATH,
   AUTOMATIONS_PLUGIN_PANEL_PATH,
 } from "@/lib/route-paths";
-import { ToolsHubExperimentProvider } from "@/components/tools/tools-experiment-context";
 import { PluginPanelView } from "@/views/PluginPanelView";
 import {
   PluginPanelHeaderActions,
   PluginPanelHeaderCenter,
 } from "./PluginPanelHeader";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
-import { PluginComposerActions } from "./PluginComposerActions";
+import { ComposerActionsSlot } from "./PluginComposerActions";
 import { PluginContext } from "./plugin-context";
 import {
   PluginComposerHostProvider,
@@ -52,9 +56,12 @@ import { getComposerTextEffects } from "@/lib/composer-text-effects";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import {
   PluginPanelTabContent,
+  usePluginNewThreadPanelActions,
   usePluginPanelActions,
   type OpenPluginPanelArgs,
 } from "./PluginPanelActions";
+import { NewTabActions } from "@/components/secondary-panel/NewTabFileSearch";
+import { buildFileOpenerPanelTab } from "./file-opener-tabs";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
 import type { PromptDraftState } from "@/lib/prompt-draft";
 
@@ -331,7 +338,7 @@ describe("useComposer", () => {
 
   function ComposerCustomizationMount() {
     const view = useComposerView();
-    return <PluginComposerActions view={view} />;
+    return <ComposerActionsSlot view={view} />;
   }
 
   it("writes quotes into the thread draft and fires the focus bus", () => {
@@ -1257,22 +1264,17 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
     );
   }
 
-  it.each([true, false])(
-    "keeps the Automations row in the nav list when Extensions is enabled=%s",
-    (enabled) => {
-      registerAutomationsPanel();
+  it("keeps the Automations row in the nav list", () => {
+    registerAutomationsPanel();
 
-      render(
-        <ToolsHubExperimentProvider enabled={enabled}>
-          <MemoryRouter>
-            <PluginNavSidebarItems />
-          </MemoryRouter>
-        </ToolsHubExperimentProvider>,
-      );
+    render(
+      <MemoryRouter>
+        <PluginNavSidebarItems />
+      </MemoryRouter>,
+    );
 
-      expect(screen.getByRole("button", { name: "Automations" })).toBeDefined();
-    },
-  );
+    expect(screen.getByRole("button", { name: "Automations" })).toBeDefined();
+  });
 
   it("renders a sidebar entry that routes to the plugin panel", () => {
     setPluginSlotRegistrations(
@@ -1512,6 +1514,17 @@ describe("plugin thread panel actions", () => {
     );
   }
 
+  function NewThreadPanelProbe({
+    projectId,
+    params,
+  }: PluginNewThreadPanelProps) {
+    return (
+      <div>
+        new thread panel for {String(projectId)} / {JSON.stringify(params)}
+      </div>
+    );
+  }
+
   function ActionsProbe({
     threadId,
     openPluginPanel,
@@ -1563,7 +1576,12 @@ describe("plugin thread panel actions", () => {
               setTab(createPluginPanelFixedPanelTab(args))
             }
           />
-          {tab ? <PluginPanelTabContent tab={tab} threadId="thr_9" /> : null}
+          {tab ? (
+            <PluginPanelTabContent
+              tab={tab}
+              context={{ kind: "thread", threadId: "thr_9" }}
+            />
+          ) : null}
         </>
       );
     }
@@ -1632,6 +1650,68 @@ describe("plugin thread panel actions", () => {
     expect(screen.queryByText("Issue")).toBeNull();
   });
 
+  it("offers only opted-in New thread actions on the root panel", () => {
+    setPluginSlotRegistrations(
+      "demo",
+      registrationSet({
+        threadPanelActions: [
+          { id: "issue", title: "Thread issue", component: PanelProbe },
+        ],
+        newThreadPanelActions: [
+          {
+            id: "setup",
+            title: "Set up thread",
+            icon: "Wand",
+            component: NewThreadPanelProbe,
+            run: ({ projectId, openPanel }) =>
+              openPanel({
+                title: `Setup for ${String(projectId)}`,
+                params: { source: "root" },
+              }),
+          },
+        ],
+      }),
+    );
+
+    function RootActionHarness() {
+      const [tab, setTab] = useState<ReturnType<
+        typeof createPluginPanelFixedPanelTab
+      > | null>(null);
+      const entries = usePluginNewThreadPanelActions({
+        openPluginPanel: (args) => setTab(createPluginPanelFixedPanelTab(args)),
+        projectId: "proj_1",
+      });
+      return (
+        <>
+          <NewTabActions
+            onStartTerminal={() => undefined}
+            pluginActions={entries}
+          />
+          {tab ? (
+            <PluginPanelTabContent
+              tab={tab}
+              context={{ kind: "new-thread", projectId: "proj_1" }}
+            />
+          ) : null}
+        </>
+      );
+    }
+
+    const root = render(<RootActionHarness />);
+    expect(screen.getByText("Start terminal")).toBeDefined();
+    expect(screen.getByText("Set up thread")).toBeDefined();
+    expect(screen.queryByText("Thread issue")).toBeNull();
+    fireEvent.click(screen.getByText("Set up thread"));
+    expect(
+      screen.getByText('new thread panel for proj_1 / {"source":"root"}'),
+    ).toBeDefined();
+    root.unmount();
+
+    render(<ActionsProbe threadId="thr_9" openPluginPanel={vi.fn()} />);
+    expect(screen.getByText("Thread issue")).toBeDefined();
+    expect(screen.queryByText("Set up thread")).toBeNull();
+  });
+
   it("degrades to a placeholder when the tab's action is gone", () => {
     const tab = createPluginPanelFixedPanelTab({
       actionId: "issue",
@@ -1639,7 +1719,12 @@ describe("plugin thread panel actions", () => {
       pluginId: "ghost",
       title: "Issue",
     });
-    render(<PluginPanelTabContent tab={tab} threadId="thr_9" />);
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_9" }}
+      />,
+    );
     expect(screen.getByText(/This plugin tab is not available/)).toBeDefined();
   });
 
@@ -1659,7 +1744,12 @@ describe("plugin thread panel actions", () => {
       title: "Issue",
     });
 
-    render(<PluginPanelTabContent tab={tab} threadId="thr_9" />);
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_9" }}
+      />,
+    );
     expect(screen.getByText("panel body for thr_9 / null")).toBeDefined();
   });
 });
@@ -1693,42 +1783,148 @@ describe("plugin file opener tabs", () => {
         ],
       }),
     );
-    const tab = createPluginPanelFixedPanelTab({
-      actionId: "file-opener:editor",
-      paramsJson: JSON.stringify({
-        path: "notes/todo.md",
-        source: {
-          kind: "workspace",
-          threadId: null,
-          environmentId: "env_1",
-          projectId: null,
-        },
+    const tab = {
+      ...createPluginPanelFixedPanelTab({
+        actionId: "file-opener:editor",
+        paramsJson: JSON.stringify({
+          path: "notes/todo.md",
+          source: {
+            kind: "workspace",
+            threadId: null,
+            environmentId: "env_1",
+            projectId: null,
+          },
+        }),
+        pluginId: "notes",
+        title: "todo.md",
       }),
-      pluginId: "notes",
-      title: "todo.md",
-    });
+      fileOpenerOwner: {
+        kind: "workspace-file-preview" as const,
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 7, endLineNumber: 9 },
+          path: "notes/todo.md",
+          source: { kind: "working-tree" as const },
+          statusLabel: null,
+        },
+        threadId: null,
+      },
+    };
 
-    render(<PluginPanelTabContent tab={tab} threadId={null} />);
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "new-thread", projectId: null }}
+        fileOpenerOriginal={<div>native preview</div>}
+      />,
+    );
 
     expect(
       screen.getByText("editor notes/todo.md @ workspace:env_1"),
     ).toBeDefined();
   });
 
-  it("degrades to a placeholder when the opener is gone or params are junk", () => {
-    const orphanTab = createPluginPanelFixedPanelTab({
-      actionId: "file-opener:gone",
-      paramsJson: JSON.stringify({
-        path: "a.md",
-        source: { kind: "workspace" },
+  it("lets an opener delegate to the exact native preview node", () => {
+    function DelegatingEditor({
+      experimental_Original: Original,
+    }: PluginFileOpenerProps) {
+      return <Original />;
+    }
+    setPluginSlotRegistrations(
+      "notes",
+      registrationSet({
+        fileOpeners: [
+          {
+            id: "editor",
+            title: "Notes editor",
+            extensions: ["md"],
+            component: DelegatingEditor,
+          },
+        ],
       }),
-      pluginId: "ghost",
-      title: "a.md",
-    });
-    const { unmount } = render(
-      <PluginPanelTabContent tab={orphanTab} threadId={null} />,
     );
-    expect(screen.getByText(/file opener is not available/)).toBeDefined();
+    const tab = buildFileOpenerPanelTab(
+      { id: "editor", pluginId: "notes" },
+      {
+        path: "notes/todo.md",
+        source: {
+          kind: "workspace",
+          environmentId: "env_1",
+          projectId: null,
+          threadId: "thr_1",
+        },
+      },
+      {
+        kind: "workspace-file-preview",
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 7, endLineNumber: 9 },
+          path: "notes/todo.md",
+          source: { kind: "working-tree" },
+          statusLabel: null,
+        },
+        threadId: "thr_1",
+      },
+    );
+
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_1" }}
+        fileOpenerOriginal={
+          <button type="button">Native line 7 and editor actions</button>
+        }
+      />,
+    );
+
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native line 7 and editor actions",
+    );
+  });
+
+  it("uses the owner when the opener is gone and a placeholder for junk params", () => {
+    const orphanTab = {
+      ...createPluginPanelFixedPanelTab({
+        actionId: "file-opener:gone",
+        paramsJson: JSON.stringify({
+          path: "a.md",
+          source: {
+            kind: "workspace",
+            threadId: null,
+            environmentId: "env_1",
+            projectId: null,
+          },
+        }),
+        pluginId: "ghost",
+        title: "a.md",
+      }),
+      fileOpenerOwner: {
+        kind: "workspace-file-preview" as const,
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 3, endLineNumber: 4 },
+          path: "a.md",
+          source: { kind: "working-tree" as const },
+          statusLabel: null,
+        },
+        threadId: null,
+      },
+    };
+    const { unmount } = render(
+      <PluginPanelTabContent
+        tab={orphanTab}
+        context={{ kind: "new-thread", projectId: null }}
+        fileOpenerOriginal={
+          <button type="button">Native preview actions for a.md</button>
+        }
+      />,
+    );
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native preview actions for a.md",
+    );
     unmount();
 
     setPluginSlotRegistrations(
@@ -1750,7 +1946,76 @@ describe("plugin file opener tabs", () => {
       pluginId: "notes",
       title: "junk",
     });
-    render(<PluginPanelTabContent tab={junkParamsTab} threadId={null} />);
+    render(
+      <PluginPanelTabContent
+        tab={junkParamsTab}
+        context={{ kind: "new-thread", projectId: null }}
+        fileOpenerOriginal={<div>must not render</div>}
+      />,
+    );
     expect(screen.getByText(/file opener is not available/)).toBeDefined();
+  });
+
+  it("restores the exact native preview node when the opener crashes", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    function CrashingEditor(): never {
+      throw new Error("editor crashed");
+    }
+    setPluginSlotRegistrations(
+      "notes",
+      registrationSet({
+        fileOpeners: [
+          {
+            id: "editor",
+            title: "Notes editor",
+            extensions: ["md"],
+            component: CrashingEditor,
+          },
+        ],
+      }),
+    );
+    const tab = {
+      ...createPluginPanelFixedPanelTab({
+        actionId: "file-opener:editor",
+        paramsJson: JSON.stringify({
+          path: "notes/todo.md",
+          source: {
+            kind: "workspace",
+            threadId: "thr_1",
+            environmentId: "env_1",
+            projectId: null,
+          },
+        }),
+        pluginId: "notes",
+        title: "todo.md",
+      }),
+      fileOpenerOwner: {
+        kind: "workspace-file-preview" as const,
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 7, endLineNumber: 9 },
+          path: "notes/todo.md",
+          source: { kind: "working-tree" as const },
+          statusLabel: null,
+        },
+        threadId: "thr_1",
+      },
+    };
+
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_1" }}
+        fileOpenerOriginal={
+          <button type="button">Native selection and editor actions</button>
+        }
+      />,
+    );
+
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native selection and editor actions",
+    );
   });
 });

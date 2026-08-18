@@ -1,8 +1,4 @@
 import path from "node:path";
-import {
-  getBuiltInAgentProviderInfo,
-  isAgentProviderId,
-} from "@bb/agent-providers";
 import { formatCustomAcpAgentProviderId } from "@bb/config/bb-app-managed-config";
 import {
   getAppSettings,
@@ -15,7 +11,6 @@ import {
   publicApiRoutes,
   typedRoutes,
   type PublicApiSchema,
-  type ThreadComposerBootstrapResponse,
   type ThreadConversationOutlineResponse,
   type ThreadTimelineQuery,
 } from "@bb/server-contract";
@@ -69,7 +64,6 @@ import {
   getLastThreadOutput,
   listThreadEventRows,
 } from "../../services/threads/thread-data.js";
-import { resolveSystemExecutionOptions } from "../../services/system/execution-options.js";
 import { findKnownAcpAgentForProviderId } from "../../services/system/known-acp-agents.js";
 import { listThreadPromptHistory } from "../../services/prompt-history.js";
 import { tryResolveExistingThreadExecutionPlan } from "../../services/threads/thread-execution-plan.js";
@@ -78,12 +72,13 @@ import {
   parseInteger,
   parseOptionalInteger,
 } from "../../services/lib/validation.js";
+import { resolveProviderPlanCommand } from "../../services/providers/provider-plan-command.js";
 import { parsePathKindInclusion } from "../path-list-inclusion.js";
 import { parseFileListLimit } from "../file-list-query.js";
 import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
 
 function resolveThreadProviderDisplayName(
-  deps: Pick<AppDeps, "config">,
+  deps: Pick<AppDeps, "config" | "providerRegistry">,
   providerId: string,
 ): string | undefined {
   const customAcpAgent = deps.config.customAcpAgents.find(
@@ -96,60 +91,7 @@ function resolveThreadProviderDisplayName(
   if (knownAcpAgent) {
     return knownAcpAgent.displayName;
   }
-  return isAgentProviderId(providerId)
-    ? getBuiltInAgentProviderInfo(providerId).displayName
-    : undefined;
-}
-
-interface ThreadComposerExecutionOptionsSource {
-  archivedAt: number | null;
-  environmentId: string | null;
-}
-
-function shouldResolveThreadComposerExecutionOptions(
-  thread: ThreadComposerExecutionOptionsSource,
-): boolean {
-  return thread.archivedAt === null && thread.environmentId !== null;
-}
-
-async function buildThreadComposerBootstrapResponse(
-  deps: AppDeps,
-  threadId: string,
-): Promise<ThreadComposerBootstrapResponse> {
-  const thread = requirePublicThread(deps.db, threadId);
-  const defaultExecutionOptions =
-    (
-      await tryResolveExistingThreadExecutionPlan(deps, {
-        executionSource: "client/turn/requested",
-        input: {},
-        threadId,
-      })
-    )?.defaultView ?? null;
-  const composerEnvironmentId = shouldResolveThreadComposerExecutionOptions(
-    thread,
-  )
-    ? thread.environmentId
-    : null;
-  const executionOptions = composerEnvironmentId
-    ? await resolveSystemExecutionOptions(deps, {
-        environmentId: composerEnvironmentId,
-        providerId: thread.providerId,
-      })
-    : null;
-
-  return {
-    defaultExecutionOptions,
-    queuedMessages: listQueuedThreadMessages(deps.db, threadId).map(
-      toThreadQueuedMessage,
-    ),
-    executionOptions,
-    pendingInteractions:
-      deps.pendingInteractions.listPendingThreadInteractions(threadId),
-    promptHistory: listThreadPromptHistory(deps, {
-      threadId,
-      limit: PROMPT_HISTORY_ENTRY_LIMIT,
-    }),
-  };
+  return deps.providerRegistry.get(providerId)?.info.displayName;
 }
 
 function validateFilePath(filePath: string): void {
@@ -413,6 +355,10 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
             maxSeq,
             page,
             providerDisplayName,
+            planCommand: resolveProviderPlanCommand(
+              deps.providerRegistry,
+              thread.providerId,
+            ),
             summaryOnly,
           },
         );
@@ -503,12 +449,6 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       output: getLastThreadOutput(deps.db, context.req.param("id")),
     });
   });
-
-  get(routes.composerBootstrap, async (context) =>
-    context.json(
-      await buildThreadComposerBootstrapResponse(deps, context.req.param("id")),
-    ),
-  );
 
   get(routes.queuedMessages, (context) => {
     const threadId = context.req.param("id");

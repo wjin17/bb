@@ -45,6 +45,7 @@ import {
   hasParentedEventCrossingSequence,
   listStoredTimelineWindowEventRows,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
+  listStoredTurnRejectedRowsByClientRequestIds,
   MissingStoredTurnStartedError,
   listActiveBackgroundTaskCountsByThreadIds,
   listLatestBackgroundTaskStateRowsByItemIds,
@@ -464,6 +465,56 @@ describe("events", () => {
             data: JSON.stringify({
               providerThreadId: "provider_thr_resumed",
               turnId: "turn_new",
+            }),
+          },
+        ]),
+      { behavior: "immediate" },
+    );
+
+    expect(result.skippedTurnUnstartedInputIndexes).toEqual([0]);
+    expect(result.insertedInputIndexes).toEqual([1]);
+    expect(
+      listEvents(db, { threadId: thread.id }).map((event) => event.type),
+    ).toEqual(["turn/started"]);
+  });
+
+  it("drops orphan provider/unhandled events instead of failing the batch", () => {
+    const { db, thread } = setup();
+
+    // A provider can label its own internal traffic with a turn id bb never
+    // started (Codex tags automatic-compaction events "auto-compact-N"). An
+    // unhandled passthrough event is diagnostic only, so dropping it is always
+    // cheaper than rolling back the batch it rode in with — which the daemon
+    // would then repost forever, stalling every thread on the host.
+    const result = db.transaction(
+      (tx) =>
+        appendDaemonEventsInTransaction(tx, [
+          {
+            threadId: thread.id,
+            type: "provider/unhandled",
+            ...createTurnEventFields({ turnId: "auto-compact-1" }),
+            environmentId: null,
+            providerThreadId: "provider_thr_compacting",
+            data: JSON.stringify({
+              providerThreadId: "provider_thr_compacting",
+              providerId: "codex",
+              rawType: "sdk/custom",
+              rawEvent: {
+                jsonrpc: "2.0",
+                method: "sdk/message",
+                params: { turnId: "auto-compact-1" },
+              },
+            }),
+          },
+          {
+            threadId: thread.id,
+            type: "turn/started",
+            ...createTurnEventFields({ turnId: "turn_after_compaction" }),
+            environmentId: null,
+            providerThreadId: "provider_thr_compacting",
+            data: JSON.stringify({
+              providerThreadId: "provider_thr_compacting",
+              turnId: "turn_after_compaction",
             }),
           },
         ]),
@@ -1213,6 +1264,43 @@ describe("events", () => {
     ).toEqual([3, 5]);
   });
 
+  it("lists rejected rows for requested client turn sequences", () => {
+    const { db, thread } = setup();
+
+    insertEvents(db, noopNotifier, [
+      {
+        threadId: thread.id,
+        sequence: 3,
+        type: "client/turn/rejected",
+        ...threadEventFields,
+        data: JSON.stringify({
+          requestId: "creq_23456789ab",
+          reason: "provider_rpc_error",
+          message: "No active turn",
+        }),
+      },
+      {
+        threadId: thread.id,
+        sequence: 4,
+        type: "client/turn/rejected",
+        ...threadEventFields,
+        data: JSON.stringify({
+          requestId: "creq_23456789ac",
+          reason: "provider_rpc_error",
+          message: "No active turn",
+        }),
+      },
+    ]);
+
+    expect(
+      listStoredTurnRejectedRowsByClientRequestIds(db, {
+        threadId: thread.id,
+        afterSequence: 2,
+        clientRequestIds: ["creq_23456789ac"],
+      }).map((row) => row.sequence),
+    ).toEqual([4]);
+  });
+
   it("lists only the latest goal event row per thread", () => {
     const { db, project, thread } = setup();
     const otherThread = createThread(db, noopNotifier, {
@@ -1261,7 +1349,7 @@ describe("events", () => {
 
     const rowsByThreadId = new Map(
       listLatestGoalEventRowsByThreadIds(db, {
-        threadIds: [thread.id, otherThread.id],
+        threadIds: [thread.id, otherThread.id, thread.id],
       }).map((row) => [row.threadId, row]),
     );
 
@@ -1337,7 +1425,7 @@ describe("events", () => {
 
     const rowsByThreadId = new Map(
       listOpenTurnInputAcceptedRowsByThreadIds(db, {
-        threadIds: [thread.id, otherThread.id],
+        threadIds: [thread.id, otherThread.id, thread.id],
       }).map((row) => [row.threadId, row]),
     );
 
@@ -1381,6 +1469,7 @@ describe("events", () => {
         keys: [
           { threadId: thread.id, requestId: "creq_23456789aa" },
           { threadId: otherThread.id, requestId: "creq_23456789aa" },
+          { threadId: thread.id, requestId: "creq_23456789aa" },
         ],
       }).map((row) => [row.threadId, row]),
     );
@@ -1637,7 +1726,7 @@ describe("events", () => {
     expect(getActiveStoredTurnId(db, thread.id)).toBeNull();
   });
 
-  it("resets the latest provider thread id after an environment directory update", () => {
+  it("preserves the latest provider thread id after an environment directory update", () => {
     const { db, thread } = setup();
 
     appendStoredThreadEvent(db, noopNotifier, {
@@ -1668,6 +1757,7 @@ describe("events", () => {
         },
       },
     });
+    expect(getLastStoredProviderThreadId(db, thread.id)).toBe("provider_old");
     appendStoredThreadEvent(db, noopNotifier, {
       threadId: thread.id,
       scope: turnScope("turn_1"),
@@ -1678,7 +1768,7 @@ describe("events", () => {
         status: "completed",
       },
     });
-    expect(getLastStoredProviderThreadId(db, thread.id)).toBeNull();
+    expect(getLastStoredProviderThreadId(db, thread.id)).toBe("provider_old");
 
     appendStoredThreadEvent(db, noopNotifier, {
       threadId: thread.id,
@@ -3580,7 +3670,7 @@ describe("events", () => {
 
     const countsByThreadId = new Map(
       listActiveBackgroundTaskCountsByThreadIds(db, {
-        threadIds: [thread.id],
+        threadIds: [thread.id, thread.id],
       }).map((row) => [row.threadId, row]),
     );
 
@@ -3595,7 +3685,7 @@ describe("events", () => {
   it("chunks thread IDs before SQLite reaches its variable limit", () => {
     const { db } = setup();
     const threadIds = Array.from(
-      { length: 16_378 },
+      { length: 32_753 },
       (_, index) => `thr_missing_${index}`,
     );
 
@@ -3648,7 +3738,7 @@ describe("events", () => {
       threadIds: [thread.id, otherThread.id],
     });
     const missingThreadIds = Array.from(
-      { length: 16_376 },
+      { length: 32_751 },
       (_, index) => `thr_missing_${index}`,
     );
     const chunkedRows = listActiveBackgroundTaskCountsByThreadIds(db, {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { AgentRuntime, AgentRuntimeOptions } from "@bb/agent-runtime";
 import type { ThreadEvent } from "@bb/domain";
-import { turnScope } from "@bb/domain";
+import { threadScope, turnScope } from "@bb/domain";
 import type { HostDaemonInjectedSkillSource } from "@bb/host-daemon-contract";
 import type { HostWatcher } from "@bb/host-watcher";
 import {
@@ -197,6 +197,7 @@ function createFakeWorkspace(path: string, isGitRepo = true) {
       files: [],
       shortstat: "",
       mergeBaseRef: null,
+      truncated: false,
     })),
     diffPatch: vi.fn(async () => []),
     getPullRequest: vi.fn(async () => ({ outcome: "none" as const })),
@@ -257,6 +258,10 @@ function createFakeRuntime() {
     startThread: vi.fn(async (_args: StartThreadArgs) => ({
       providerThreadId: "provider-1",
     })),
+    prepareThreadRewind: vi.fn(async () => ({
+      providerThreadId: "provider-rewind-1",
+    })),
+    discardThreadRewind: vi.fn(async () => undefined),
     resumeThread: vi.fn(async (_args: ResumeThreadArgs) => ({
       providerThreadId: "provider-1",
     })),
@@ -264,7 +269,9 @@ function createFakeRuntime() {
     steerTurn: vi.fn(async (_args: SteerTurnArgs) => ({
       status: "steered" as const,
     })),
-    stopThread: vi.fn(async (_args: StopThreadArgs) => undefined),
+    stopThread: vi.fn(async (_args: StopThreadArgs) => ({
+      providerCheckpointId: null,
+    })),
     clearThreadGoal: vi.fn(async () => ({ cleared: true })),
     renameThread: vi.fn(async (_args: RenameThreadArgs) => undefined),
     archiveThread: vi.fn(async () => undefined),
@@ -411,7 +418,11 @@ describe("RuntimeManager", () => {
     });
 
     await expect(
-      manager.reapIdleProviderSessions({ idleForMs: 1_000, nowMs: 5_000 }),
+      manager.reapIdleProviderSessions({
+        idleForMs: 1_000,
+        nowMs: 5_000,
+        providerSessionReapingEnabled: false,
+      }),
     ).resolves.toEqual({
       reapedSessions: [
         {
@@ -433,11 +444,54 @@ describe("RuntimeManager", () => {
     expect(firstRuntime.reapIdleProviderSessions).toHaveBeenCalledWith({
       idleForMs: 1_000,
       nowMs: 5_000,
+      providerSessionReapingEnabled: false,
+      runThreadExclusive: expect.any(Function),
     });
     expect(secondRuntime.reapIdleProviderSessions).toHaveBeenCalledWith({
       idleForMs: 1_000,
       nowMs: 5_000,
+      providerSessionReapingEnabled: false,
+      runThreadExclusive: expect.any(Function),
     });
+  });
+
+  it("does not release a session while its thread command is in flight", async () => {
+    const runtime = createFakeRuntime();
+    const releaseWork = vi.fn(async () => ({
+      idleForMs: 2_000,
+      providerId: "claude-code",
+      providerThreadId: "provider-thread-1",
+      threadId: "thread-1",
+    }));
+    runtime.reapIdleProviderSessions.mockImplementation(async (args) => {
+      if (!args.runThreadExclusive) {
+        throw new Error("Expected thread control callback");
+      }
+      const released = await args.runThreadExclusive("thread-1", releaseWork);
+      return { reapedSessions: released ? [released] : [] };
+    });
+    const manager = new RuntimeManager({
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-1"),
+      createRuntime: () => runtime,
+    });
+    await manager.ensureEnvironment({
+      environmentId: "env-1",
+      workspacePath: "/tmp/env-1",
+    });
+    const finishCommand = await manager.retainEnvironmentForThreadCommand(
+      "env-1",
+      "thread-1",
+    );
+
+    const result = await manager.reapIdleProviderSessions({
+      idleForMs: 1_000,
+      nowMs: 5_000,
+      providerSessionReapingEnabled: true,
+    });
+
+    expect(result.reapedSessions).toEqual([]);
+    expect(releaseWork).not.toHaveBeenCalled();
+    finishCommand();
   });
 
   it("passes staged injected skill roots to created runtimes", async () => {
@@ -542,7 +596,7 @@ describe("RuntimeManager", () => {
       environmentId: "env-skills",
       workspacePath: "/tmp/env-1",
     });
-    const release = manager.retainEnvironmentForThreadCommand(
+    const release = await manager.retainEnvironmentForThreadCommand(
       "env-skills",
       "thread-1",
     );
@@ -1401,7 +1455,7 @@ describe("RuntimeManager", () => {
       environmentId: "env-1",
       workspacePath: "/tmp/env-1",
     });
-    const release = manager.retainEnvironmentForThreadCommand(
+    const release = await manager.retainEnvironmentForThreadCommand(
       "env-1",
       "thread-1",
     );
@@ -1420,6 +1474,109 @@ describe("RuntimeManager", () => {
 
     expect(manager.get("env-1")).toBeUndefined();
     expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for an old-environment thread command before releasing a moved thread", async () => {
+    const oldRuntime = createFakeRuntime();
+    const manager = new RuntimeManager({
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-old"),
+      createRuntime: () => oldRuntime,
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-old",
+      workspacePath: "/tmp/env-old",
+    });
+    oldRuntime.setActiveTurn("thread-1", "turn-old");
+    const release = await manager.retainEnvironmentForThreadCommand(
+      "env-old",
+      "thread-1",
+    );
+    const handoff = manager.releaseThreadFromOtherEnvironments({
+      activeTurn: "interrupt",
+      environmentId: "env-new",
+      threadId: "thread-1",
+    });
+
+    await Promise.resolve();
+    expect(oldRuntime.stopThread).not.toHaveBeenCalled();
+
+    release();
+    await handoff;
+
+    expect(oldRuntime.stopThread).toHaveBeenCalledWith({
+      threadId: "thread-1",
+    });
+  });
+
+  it("releases a moved thread while another environment control waits", async () => {
+    const oldRuntime = createFakeRuntime();
+    const manager = new RuntimeManager({
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-old"),
+      createRuntime: () => oldRuntime,
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-old",
+      workspacePath: "/tmp/env-old",
+    });
+    // A turn command for the new environment holds its retain while a control
+    // command for the old environment waits for that retain. The waiting
+    // command must not hold the thread control lane against it.
+    const release = await manager.retainEnvironmentForThreadCommand(
+      "env-new",
+      "thread-1",
+    );
+    const oldEnvironmentControl = manager.releaseThreadFromOtherEnvironments({
+      activeTurn: "interrupt",
+      environmentId: "env-old",
+      threadId: "thread-1",
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    const turnHandoff = manager
+      .releaseThreadFromOtherEnvironments({
+        activeTurn: "interrupt",
+        environmentId: "env-new",
+        threadId: "thread-1",
+      })
+      .then(() => {
+        release();
+      });
+
+    await expect(
+      Promise.all([oldEnvironmentControl, turnHandoff]),
+    ).resolves.toBeDefined();
+    // A later turn on the same thread must still acquire the control lane.
+    await expect(
+      manager.retainEnvironmentForThreadCommand("env-new", "thread-1"),
+    ).resolves.toBeInstanceOf(Function);
+  });
+
+  it("keeps an old-environment turn when a control declines to interrupt it", async () => {
+    const oldRuntime = createFakeRuntime();
+    const manager = new RuntimeManager({
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-old"),
+      createRuntime: () => oldRuntime,
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-old",
+      workspacePath: "/tmp/env-old",
+    });
+    oldRuntime.setActiveTurn("thread-1", "turn-old");
+
+    const result = await manager.releaseThreadFromOtherEnvironments({
+      activeTurn: "keep",
+      environmentId: "env-new",
+      threadId: "thread-1",
+    });
+
+    expect(oldRuntime.stopThread).not.toHaveBeenCalled();
+    expect(result.activeTurnEnvironmentIds).toEqual(["env-old"]);
+    expect(result.releasedEnvironmentIds).toEqual([]);
   });
 
   it("keeps an environment runtime while an accepted turn awaits its first event", async () => {
@@ -1658,7 +1815,12 @@ describe("RuntimeManager", () => {
     onProcessExit?.({
       providerId: "fake",
       threads: [
-        { threadId: "thread-1", activeTurnId: null, providerThreadId: null },
+        {
+          threadId: "thread-1",
+          activeTurnId: null,
+          pendingTurnStart: false,
+          providerThreadId: null,
+        },
       ],
       code: 1,
       expected: false,
@@ -1697,7 +1859,12 @@ describe("RuntimeManager", () => {
     onProcessExit?.({
       providerId: "fake-alpha",
       threads: [
-        { threadId: "thread-a", activeTurnId: null, providerThreadId: null },
+        {
+          threadId: "thread-a",
+          activeTurnId: null,
+          pendingTurnStart: false,
+          providerThreadId: null,
+        },
       ],
       code: 1,
       expected: false,
@@ -1759,6 +1926,7 @@ describe("RuntimeManager", () => {
         {
           threadId: "thread-1",
           activeTurnId: "turn-1",
+          pendingTurnStart: false,
           providerThreadId: "provider-1",
         },
       ],
@@ -1847,6 +2015,7 @@ describe("RuntimeManager", () => {
         {
           threadId: "thread-idle",
           activeTurnId: null,
+          pendingTurnStart: false,
           providerThreadId: "provider-idle",
         },
       ],
@@ -1857,6 +2026,67 @@ describe("RuntimeManager", () => {
     });
 
     expect(emittedEvents).toEqual([]);
+  });
+
+  it("emits a thread failure when a provider exits before turn/started", async () => {
+    const emittedEvents: Array<{
+      environmentId: string;
+      event: ThreadEvent;
+    }> = [];
+    const runtime = createFakeRuntime();
+    let onProcessExit:
+      | NonNullable<AgentRuntimeOptions["onProcessExit"]>
+      | undefined;
+    const manager = new RuntimeManager({
+      provisionWorkspace: createProvisionWorkspaceMock(
+        "/tmp/env-pending-turn-exit",
+      ).mockResolvedValue(createFakeWorkspace("/tmp/env-pending-turn-exit")),
+      createRuntime: vi.fn((options) => {
+        onProcessExit = options.onProcessExit;
+        return runtime;
+      }),
+      onEvent: (event) => {
+        emittedEvents.push(event);
+      },
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-pending-turn-exit",
+      workspacePath: "/tmp/env-pending-turn-exit",
+    });
+    if (!onProcessExit) {
+      throw new Error("Expected runtime callbacks to be captured");
+    }
+
+    onProcessExit({
+      providerId: "claude-code",
+      threads: [
+        {
+          threadId: "thread-pending",
+          activeTurnId: null,
+          pendingTurnStart: true,
+          providerThreadId: "provider-pending",
+        },
+      ],
+      code: 1,
+      expected: false,
+      signal: null,
+      stderr: "provider failed before acknowledging the turn",
+    });
+
+    expect(emittedEvents).toEqual([
+      {
+        environmentId: "env-pending-turn-exit",
+        event: {
+          type: "system/error",
+          threadId: "thread-pending",
+          scope: threadScope(),
+          code: "provider_process_exited",
+          message: 'Provider "claude-code" exited unexpectedly with code 1',
+          detail: "stderr:\nprovider failed before acknowledging the turn",
+        },
+      },
+    ]);
   });
 
   it("does not emit failure events for expected provider exits", async () => {
@@ -1904,6 +2134,7 @@ describe("RuntimeManager", () => {
         {
           threadId: "thread-1",
           activeTurnId: "turn-1",
+          pendingTurnStart: false,
           providerThreadId: "provider-1",
         },
       ],
