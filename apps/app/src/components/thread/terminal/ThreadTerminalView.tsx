@@ -135,6 +135,7 @@ interface FocusTerminalFromTouchReleaseArgs {
   changedTouches: readonly TerminalTouchPoint[];
   focus: () => void;
   gesture: TerminalTouchFocusGesture | null;
+  handledByPointerEvents: boolean;
   releasedAt: number;
   remainingTouchCount: number;
 }
@@ -190,10 +191,11 @@ export function focusTerminalFromTouchRelease({
   changedTouches,
   focus,
   gesture,
+  handledByPointerEvents,
   releasedAt,
   remainingTouchCount,
 }: FocusTerminalFromTouchReleaseArgs): boolean {
-  if (remainingTouchCount !== 0) {
+  if (handledByPointerEvents || remainingTouchCount !== 0) {
     return false;
   }
   const completedGesture = updateTerminalTouchFocusGesture(
@@ -214,6 +216,13 @@ export function focusTerminalFromTouchRelease({
   }
   focus();
   return true;
+}
+
+export function shouldStartTerminalTouchPointerGesture(
+  activePointerId: number | null,
+  isPrimary: boolean,
+): boolean {
+  return activePointerId === null && isPrimary;
 }
 
 function terminalTouchPoints(
@@ -1239,6 +1248,8 @@ export function ThreadTerminalView({
   const pointerStartPointRef = useRef<TerminalSelectionAnchorPoint | null>(
     null,
   );
+  const activeTouchPointerIdRef = useRef<number | null>(null);
+  const touchHandledByPointerEventsRef = useRef(false);
   const touchFocusGestureRef = useRef<TerminalTouchFocusGesture | null>(null);
   const lastPointerReleaseAnchorRef = useRef<TerminalSelectionAnchor | null>(
     null,
@@ -1437,6 +1448,19 @@ export function ThreadTerminalView({
 
   const handleTerminalPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (
+        event.pointerType === "touch" &&
+        !shouldStartTerminalTouchPointerGesture(
+          activeTouchPointerIdRef.current,
+          event.isPrimary,
+        )
+      ) {
+        return;
+      }
+      if (event.pointerType === "touch") {
+        activeTouchPointerIdRef.current = event.pointerId;
+        touchHandledByPointerEventsRef.current = true;
+      }
       pointerIsDownRef.current = true;
       pointerStartPointRef.current =
         terminalSelectionAnchorPointFromEvent(event);
@@ -1489,6 +1513,12 @@ export function ThreadTerminalView({
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (
         event.pointerType === "touch" &&
+        activeTouchPointerIdRef.current !== event.pointerId
+      ) {
+        return;
+      }
+      if (
+        event.pointerType === "touch" &&
         pointerMovedPastTapThreshold(
           pointerStartPointRef.current,
           terminalSelectionAnchorPointFromEvent(event),
@@ -1502,6 +1532,15 @@ export function ThreadTerminalView({
 
   const handleTerminalPointerRelease = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (
+        event.pointerType === "touch" &&
+        activeTouchPointerIdRef.current !== event.pointerId
+      ) {
+        return;
+      }
+      if (event.pointerType === "touch") {
+        activeTouchPointerIdRef.current = null;
+      }
       const pointerStartPoint = pointerStartPointRef.current;
       const anchor = terminalSelectionAnchorFromPointerRelease(
         pointerStartPoint,
@@ -1588,20 +1627,28 @@ export function ThreadTerminalView({
     ],
   );
 
-  const handleTerminalPointerCancel = useCallback(() => {
-    cancelTouchLongPress();
-    pointerIsDownRef.current = false;
-    pointerStartPointRef.current = null;
-    touchLongPressActivatedRef.current = false;
-    window.requestAnimationFrame(() => {
-      reportTerminalSelection(lastPointerReleaseAnchorRef.current);
-      syncTouchSelectionHandles();
-    });
-  }, [
-    cancelTouchLongPress,
-    reportTerminalSelection,
-    syncTouchSelectionHandles,
-  ]);
+  const handleTerminalPointerCancel = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (
+        event.pointerType === "touch" &&
+        activeTouchPointerIdRef.current !== event.pointerId
+      ) {
+        return;
+      }
+      if (event.pointerType === "touch") {
+        activeTouchPointerIdRef.current = null;
+      }
+      cancelTouchLongPress();
+      pointerIsDownRef.current = false;
+      pointerStartPointRef.current = null;
+      touchLongPressActivatedRef.current = false;
+      window.requestAnimationFrame(() => {
+        reportTerminalSelection(lastPointerReleaseAnchorRef.current);
+        syncTouchSelectionHandles();
+      });
+    },
+    [cancelTouchLongPress, reportTerminalSelection, syncTouchSelectionHandles],
+  );
 
   const handleSelectionHandlePointerDown = useCallback(
     (
@@ -1683,12 +1730,20 @@ export function ThreadTerminalView({
 
   const handleTerminalTouchStart = useCallback(
     (event: ReactTouchEvent<HTMLDivElement>) => {
+      const touches = terminalTouchPoints(event.touches);
       touchFocusGestureRef.current = startTerminalTouchFocusGesture(
-        terminalTouchPoints(event.touches),
+        touches,
         event.timeStamp,
       );
+      if (touches.length !== 1) {
+        cancelTouchLongPress();
+        activeTouchPointerIdRef.current = null;
+        pointerIsDownRef.current = false;
+        pointerStartPointRef.current = null;
+        touchLongPressActivatedRef.current = false;
+      }
     },
-    [],
+    [cancelTouchLongPress],
   );
 
   const handleTerminalTouchMove = useCallback(
@@ -1705,12 +1760,17 @@ export function ThreadTerminalView({
     (event: ReactTouchEvent<HTMLDivElement>) => {
       const gesture = touchFocusGestureRef.current;
       touchFocusGestureRef.current = null;
-      // xterm cancels the synthetic mouse event on touch devices.
-      // Focus during the touch event so iOS can open its software keyboard.
+      const handledByPointerEvents = touchHandledByPointerEventsRef.current;
+      if (event.touches.length === 0) {
+        touchHandledByPointerEventsRef.current = false;
+      }
+      // Keep the upstream touch fallback for browsers where a pointer gesture
+      // never reached this component. A handled pointer owns the tap action.
       focusTerminalFromTouchRelease({
         changedTouches: terminalTouchPoints(event.changedTouches),
         focus: () => terminalRef.current?.focus(),
         gesture,
+        handledByPointerEvents,
         releasedAt: event.timeStamp,
         remainingTouchCount: event.touches.length,
       });
@@ -1719,13 +1779,21 @@ export function ThreadTerminalView({
   );
 
   const handleTerminalTouchCancel = useCallback(() => {
+    cancelTouchLongPress();
+    activeTouchPointerIdRef.current = null;
+    pointerIsDownRef.current = false;
+    pointerStartPointRef.current = null;
+    touchHandledByPointerEventsRef.current = false;
     touchFocusGestureRef.current = null;
-  }, []);
+    touchLongPressActivatedRef.current = false;
+  }, [cancelTouchLongPress]);
 
   useEffect(() => {
     cancelTouchLongPress();
     touchSelectionRangeRef.current = null;
     setTouchSelectionHandles(null);
+    activeTouchPointerIdRef.current = null;
+    touchHandledByPointerEventsRef.current = false;
     touchFocusGestureRef.current = null;
     setActiveSelection(null);
     setPasteAnchor(null);

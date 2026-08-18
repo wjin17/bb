@@ -213,6 +213,75 @@ describe("responsive Dialog", () => {
 });
 
 describe("PersistentResponsiveDrawerShell", () => {
+  it("follows the visual viewport while the software keyboard is visible", () => {
+    mockPointerCoarse(true);
+    vi.spyOn(window, "innerHeight", "get").mockReturnValue(800);
+    const originalVisualViewport = Object.getOwnPropertyDescriptor(
+      window,
+      "visualViewport",
+    );
+    const visualViewport = Object.assign(new EventTarget(), {
+      height: 500,
+      offsetTop: 0,
+    });
+    Object.defineProperty(window, "visualViewport", {
+      configurable: true,
+      value: visualViewport,
+    });
+
+    try {
+      const view = render(
+        <PersistentResponsiveDrawerShell
+          open={true}
+          onOpenChange={() => {}}
+          srLabel="Details"
+          followVisualViewport
+        >
+          <button type="button">Panel action</button>
+        </PersistentResponsiveDrawerShell>,
+      );
+      const content = document.querySelector<HTMLElement>(
+        "[data-persistent-drawer-content]",
+      );
+      expect(content?.style.height).toBe("500px");
+      expect(content?.style.bottom).toBe("300px");
+
+      visualViewport.height = 760;
+      visualViewport.dispatchEvent(new Event("resize"));
+      expect(content?.style.height).toBe("");
+      expect(content?.style.bottom).toBe("");
+
+      visualViewport.height = 480;
+      visualViewport.offsetTop = 20;
+      visualViewport.dispatchEvent(new Event("scroll"));
+      expect(content?.style.height).toBe("480px");
+      expect(content?.style.bottom).toBe("300px");
+
+      view.rerender(
+        <PersistentResponsiveDrawerShell
+          open={true}
+          onOpenChange={() => {}}
+          srLabel="Details"
+        >
+          <button type="button">Panel action</button>
+        </PersistentResponsiveDrawerShell>,
+      );
+      expect(content?.style.height).toBe("");
+      expect(content?.style.bottom).toBe("");
+
+      visualViewport.height = 400;
+      visualViewport.dispatchEvent(new Event("resize"));
+      expect(content?.style.height).toBe("");
+      expect(content?.style.bottom).toBe("");
+    } finally {
+      if (originalVisualViewport === undefined) {
+        Reflect.deleteProperty(window, "visualViewport");
+      } else {
+        Object.defineProperty(window, "visualViewport", originalVisualViewport);
+      }
+    }
+  });
+
   it("opens without applying modal state to the app tree", () => {
     mockPointerCoarse(true);
     const onContentAnimationEnd = vi.fn();

@@ -24,6 +24,8 @@ export interface ResponsiveOverlayContextValue {
 }
 
 const RESPONSIVE_DRAWER_REALIZE_FALLBACK_MS = 120;
+const RESPONSIVE_DRAWER_MAX_VIEWPORT_HEIGHT_RATIO = 0.92;
+const RESPONSIVE_DRAWER_KEYBOARD_MIN_HEIGHT_PX = 100;
 
 function resetDrawerKeyboardStyles(drawerElement: HTMLElement | null): void {
   if (drawerElement === null) return;
@@ -557,11 +559,14 @@ export function PersistentResponsiveDrawerShell({
         0,
         window.innerHeight - visualViewport.height - visualViewport.offsetTop,
       );
-      if (obscuredHeight < 100) {
+      if (obscuredHeight < RESPONSIVE_DRAWER_KEYBOARD_MIN_HEIGHT_PX) {
         resetDrawerKeyboardStyles(panel);
         return;
       }
-      panel.style.height = `${Math.min(window.innerHeight * 0.92, visualViewport.height)}px`;
+      panel.style.height = `${Math.min(
+        window.innerHeight * RESPONSIVE_DRAWER_MAX_VIEWPORT_HEIGHT_RATIO,
+        visualViewport.height,
+      )}px`;
       panel.style.bottom = `${obscuredHeight}px`;
     };
 

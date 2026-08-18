@@ -14,6 +14,7 @@ import {
   moveTerminalSelectionHandle,
   resolveTerminalTouchTapAction,
   shouldFocusTerminalAfterAsyncMount,
+  shouldStartTerminalTouchPointerGesture,
   startTerminalTouchFocusGesture,
   TERMINAL_ALLOW_PROPOSED_API,
   TERMINAL_FONT_FAMILY,
@@ -117,6 +118,7 @@ describe("terminal touch focus", () => {
         changedTouches: [{ identifier: 1, x: 43, y: 84 }],
         focus,
         gesture: startTouchFocusGesture(),
+        handledByPointerEvents: false,
         releasedAt: 200,
         remainingTouchCount: 0,
       }),
@@ -135,6 +137,7 @@ describe("terminal touch focus", () => {
         changedTouches: [{ identifier: 1, x: 40, y: 81 }],
         focus,
         gesture,
+        handledByPointerEvents: false,
         releasedAt: 200,
         remainingTouchCount: 0,
       }),
@@ -150,6 +153,7 @@ describe("terminal touch focus", () => {
         changedTouches: [{ identifier: 1, x: 40, y: 80 }],
         focus,
         gesture: startTouchFocusGesture(),
+        handledByPointerEvents: false,
         releasedAt: 800,
         remainingTouchCount: 0,
       }),
@@ -164,6 +168,28 @@ describe("terminal touch focus", () => {
         { identifier: 2, x: 80, y: 80 },
       ]),
     ).toBeNull();
+  });
+
+  it("does not focus when pointer events handled the touch", () => {
+    const focus = vi.fn();
+
+    expect(
+      focusTerminalFromTouchRelease({
+        changedTouches: [{ identifier: 1, x: 43, y: 84 }],
+        focus,
+        gesture: startTouchFocusGesture(),
+        handledByPointerEvents: true,
+        releasedAt: 200,
+        remainingTouchCount: 0,
+      }),
+    ).toBe(false);
+    expect(focus).not.toHaveBeenCalled();
+  });
+
+  it("only starts a pointer gesture for the first primary touch", () => {
+    expect(shouldStartTerminalTouchPointerGesture(null, true)).toBe(true);
+    expect(shouldStartTerminalTouchPointerGesture(null, false)).toBe(false);
+    expect(shouldStartTerminalTouchPointerGesture(1, true)).toBe(false);
   });
 });
 
