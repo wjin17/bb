@@ -20,9 +20,7 @@ import { DETAIL_GRID_CLASS } from "@/components/ui/detail-card.js";
 import { useAtomValue } from "jotai";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { ThreadSecondaryPanel } from "@/components/secondary-panel/ThreadSecondaryPanel";
-import {
-  secondaryPanelWidthPercentAtom,
-} from "@/components/secondary-panel/threadSecondaryPanelAtoms";
+import { secondaryPanelWidthPercentAtom } from "@/components/secondary-panel/threadSecondaryPanelAtoms";
 import {
   ThreadMetadataCard,
   ThreadMetadataContent,
@@ -217,6 +215,8 @@ function ThreadDetailSecondaryContentBody({
     : isSecondaryPanelOpen && (secondaryPanelHost === null || isFocused);
   const { renderBrowserDeck, ...threadSecondaryPanelProps } =
     stableSecondaryPanel;
+  const shouldRepositionDrawerForTerminal =
+    threadSecondaryPanelProps.activeTab?.kind === "terminal";
   const browserDeck = useMemo(
     () => renderBrowserDeck?.({ canShowNativeBrowserView }),
     [canShowNativeBrowserView, renderBrowserDeck],
@@ -448,9 +448,10 @@ function ThreadDetailSecondaryContentBody({
           // element and prevents the click from reaching rows inside the
           // shadow DOM. The drag handle bar still drags the drawer.
           handleOnly
-          // This drawer hosts nested picker drawers; Vaul's input repositioning
-          // reacts to any focused input, including nested search fields.
-          repositionInputs={false}
+          // Nested picker inputs must not resize their parent drawer, but the
+          // terminal's own textarea needs the drawer to follow iOS's visual
+          // viewport when the software keyboard opens.
+          repositionInputs={shouldRepositionDrawerForTerminal}
         >
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {drawerSecondaryPanelContent}

@@ -210,6 +210,8 @@ export function RootComposeSecondaryContent({
     : isSecondaryPanelOpen &&
       (secondaryPanelHost === null || paneContext?.isFocused === true);
   const { renderBrowserDeck, ...threadSecondaryPanelProps } = secondaryPanel;
+  const shouldRepositionDrawerForTerminal =
+    threadSecondaryPanelProps.activeTab?.kind === "terminal";
   const browserDeck = useMemo(
     () => renderBrowserDeck?.({ canShowNativeBrowserView }),
     [canShowNativeBrowserView, renderBrowserDeck],
@@ -379,7 +381,7 @@ export function RootComposeSecondaryContent({
           contentClassName="h-[92dvh] max-h-[92dvh]"
           onContentAnimationEnd={handleDrawerContentAnimationEnd}
           handleOnly
-          repositionInputs={false}
+          repositionInputs={shouldRepositionDrawerForTerminal}
         >
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {drawerSecondaryPanelContent}

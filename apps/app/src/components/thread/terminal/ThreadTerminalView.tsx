@@ -1,12 +1,15 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import "@xterm/xterm/css/xterm.css";
+import * as PopoverPrimitive from "@radix-ui/react-popover";
 import type {
+  IBuffer,
   IDisposable,
   ITerminalAddon,
   ITheme,
@@ -27,6 +30,9 @@ import {
 } from "@/lib/url-open-routing";
 import type { MessageProseSelection } from "@/components/thread/timeline/SelectableMessageProse.js";
 import { TimelineSelectionMenu } from "@/components/thread/timeline/TimelineSelectionMenu.js";
+import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { appToast } from "@/components/ui/app-toast";
+import { usePortalScopeProps } from "@/lib/portal-scope";
 import { buildTerminalWebSocketUrl } from "./terminal-websocket-url";
 import { TerminalWebSocketTransport } from "./terminal-websocket-transport";
 
@@ -35,6 +41,11 @@ export const TERMINAL_FONT_FAMILY =
 export const TERMINAL_UNICODE_VERSION = "11";
 export const TERMINAL_ALLOW_PROPOSED_API = true;
 const TERMINAL_SELECTION_DRAG_DIRECTION_THRESHOLD_PX = 4;
+const TERMINAL_TOUCH_TAP_MOVEMENT_THRESHOLD_PX = 10;
+const TERMINAL_TOUCH_LONG_PRESS_DELAY_MS = 450;
+const TERMINAL_TOUCH_SELECTION_MENU_CLEARANCE_PX = 28;
+const TERMINAL_TOUCH_SELECTION_MENU_MIN_TOP_SPACE_PX = 48;
+const TERMINAL_SOFTWARE_KEYBOARD_MIN_HEIGHT_PX = 100;
 
 type TerminalFitScheduler = () => void;
 
@@ -87,6 +98,112 @@ interface TerminalSelectionAnchorPoint {
 interface TerminalSelectionAnchor {
   point: TerminalSelectionAnchorPoint;
   side: "top" | "bottom";
+}
+
+interface TerminalBufferCellPosition {
+  column: number;
+  row: number;
+}
+
+interface TerminalBufferCellRange {
+  end: TerminalBufferCellPosition;
+  start: TerminalBufferCellPosition;
+}
+
+interface TerminalSelectionHandlePoint {
+  cellHeight: number;
+  x: number;
+  y: number;
+}
+
+interface TerminalSelectionHandles {
+  end: TerminalSelectionHandlePoint;
+  start: TerminalSelectionHandlePoint;
+}
+
+type TerminalSelectionHandle = "end" | "start";
+
+interface TerminalSelectionHandleDrag {
+  handle: TerminalSelectionHandle;
+  pointerId: number;
+}
+
+interface TerminalSelectionHandleMove {
+  handle: TerminalSelectionHandle;
+  range: TerminalBufferCellRange;
+}
+
+type TerminalTouchTapAction =
+  | "dismiss-selection"
+  | "focus"
+  | "open-url"
+  | "show-paste";
+
+interface ResolveTerminalTouchTapActionArgs {
+  hasSelection: boolean;
+  isKeyboardVisible: boolean;
+  isUrl: boolean;
+}
+
+interface TerminalSoftwareKeyboardVisibilityArgs {
+  layoutViewportHeight: number;
+  visualViewportHeight: number;
+  visualViewportOffsetTop: number;
+}
+
+interface TerminalScreenPointArgs {
+  clientX: number;
+  clientY: number;
+  cols: number;
+  rows: number;
+  screenRect: Pick<
+    DOMRect,
+    "bottom" | "height" | "left" | "right" | "top" | "width"
+  >;
+  viewportY: number;
+}
+
+interface TerminalCursorScreenPointArgs {
+  baseY: number;
+  cols: number;
+  cursorX: number;
+  cursorY: number;
+  rows: number;
+  screenRect: Pick<DOMRect, "height" | "left" | "top" | "width">;
+  viewportY: number;
+}
+
+interface TerminalSelectionRange {
+  column: number;
+  length: number;
+  row: number;
+}
+
+interface TerminalSelectionHandlePointArgs {
+  containerRect: Pick<DOMRect, "left" | "top">;
+  edge: TerminalSelectionHandle;
+  position: TerminalBufferCellPosition;
+  screenRect: Pick<DOMRect, "height" | "left" | "top" | "width">;
+  terminal: Pick<XTermTerminal, "cols" | "rows"> & {
+    buffer: { active: Pick<IBuffer, "viewportY"> };
+  };
+}
+
+interface TerminalTouchSelectionRectArgs {
+  range: TerminalBufferCellRange;
+  screenRect: Pick<DOMRect, "height" | "left" | "top" | "width">;
+  terminal: Pick<XTermTerminal, "cols" | "rows"> & {
+    buffer: { active: Pick<IBuffer, "viewportY"> };
+  };
+}
+
+interface TerminalTouchSelectionRect {
+  bottom: number;
+  height: number;
+  left: number;
+  right: number;
+  top: number;
+  width: number;
 }
 
 interface HasVisibleTerminalSizeArgs {
@@ -315,13 +432,420 @@ function terminalSelectionAnchorFromPointerRelease(
   };
 }
 
+export function terminalBufferCellFromScreenPoint({
+  clientX,
+  clientY,
+  cols,
+  rows,
+  screenRect,
+  viewportY,
+}: TerminalScreenPointArgs): TerminalBufferCellPosition | null {
+  if (
+    cols <= 0 ||
+    rows <= 0 ||
+    screenRect.width <= 0 ||
+    screenRect.height <= 0 ||
+    clientX < screenRect.left ||
+    clientX > screenRect.right ||
+    clientY < screenRect.top ||
+    clientY > screenRect.bottom
+  ) {
+    return null;
+  }
+
+  return {
+    column: Math.min(
+      cols - 1,
+      Math.floor(((clientX - screenRect.left) / screenRect.width) * cols),
+    ),
+    row:
+      viewportY +
+      Math.min(
+        rows - 1,
+        Math.floor(((clientY - screenRect.top) / screenRect.height) * rows),
+      ),
+  };
+}
+
+export function terminalCursorScreenPoint({
+  baseY,
+  cols,
+  cursorX,
+  cursorY,
+  rows,
+  screenRect,
+  viewportY,
+}: TerminalCursorScreenPointArgs): TerminalSelectionAnchorPoint | null {
+  const viewportRow = baseY + cursorY - viewportY;
+  if (
+    cols <= 0 ||
+    rows <= 0 ||
+    screenRect.width <= 0 ||
+    screenRect.height <= 0 ||
+    viewportRow < 0 ||
+    viewportRow >= rows
+  ) {
+    return null;
+  }
+
+  const column = Math.min(cols - 1, Math.max(0, cursorX));
+  return {
+    x: screenRect.left + ((column + 0.5) / cols) * screenRect.width,
+    y: screenRect.top + (viewportRow / rows) * screenRect.height,
+  };
+}
+
+export function terminalSelectionRangeFromCells(
+  first: TerminalBufferCellPosition,
+  second: TerminalBufferCellPosition,
+  cols: number,
+): TerminalSelectionRange {
+  const firstOffset = first.row * cols + first.column;
+  const secondOffset = second.row * cols + second.column;
+  const start = firstOffset <= secondOffset ? first : second;
+
+  return {
+    column: start.column,
+    length: Math.abs(secondOffset - firstOffset) + 1,
+    row: start.row,
+  };
+}
+
+function compareTerminalBufferCells(
+  first: TerminalBufferCellPosition,
+  second: TerminalBufferCellPosition,
+  cols: number,
+): number {
+  return first.row * cols + first.column - (second.row * cols + second.column);
+}
+
+export function terminalWordRangeAtCell(
+  buffer: IBuffer,
+  cols: number,
+  position: TerminalBufferCellPosition,
+): TerminalBufferCellRange | null {
+  let firstRow = position.row;
+  while (firstRow > 0 && buffer.getLine(firstRow)?.isWrapped) {
+    firstRow -= 1;
+  }
+
+  let lastRow = position.row;
+  while (
+    lastRow + 1 < buffer.length &&
+    buffer.getLine(lastRow + 1)?.isWrapped
+  ) {
+    lastRow += 1;
+  }
+
+  const cells: Array<{
+    isWhitespace: boolean;
+    position: TerminalBufferCellPosition;
+  }> = [];
+  let targetIndex = -1;
+  for (let row = firstRow; row <= lastRow; row += 1) {
+    const line = buffer.getLine(row);
+    if (!line) {
+      continue;
+    }
+    for (let column = 0; column < Math.min(cols, line.length); column += 1) {
+      const cell = line.getCell(column);
+      if (!cell || cell.getWidth() === 0) {
+        continue;
+      }
+      if (
+        row === position.row &&
+        (column === position.column ||
+          (cell.getWidth() === 2 && column + 1 === position.column))
+      ) {
+        targetIndex = cells.length;
+      }
+      cells.push({
+        isWhitespace: (cell.getChars() || " ").trim().length === 0,
+        position: { column, row },
+      });
+    }
+  }
+
+  if (targetIndex < 0 || cells[targetIndex]?.isWhitespace) {
+    return null;
+  }
+
+  let startIndex = targetIndex;
+  while (startIndex > 0 && !cells[startIndex - 1]?.isWhitespace) {
+    startIndex -= 1;
+  }
+  let endIndex = targetIndex;
+  while (endIndex + 1 < cells.length && !cells[endIndex + 1]?.isWhitespace) {
+    endIndex += 1;
+  }
+
+  const start = cells[startIndex]?.position;
+  const end = cells[endIndex]?.position;
+  return start && end ? { end, start } : null;
+}
+
+export function terminalSelectionHandlePoint({
+  containerRect,
+  edge,
+  position,
+  screenRect,
+  terminal,
+}: TerminalSelectionHandlePointArgs): TerminalSelectionHandlePoint | null {
+  const viewportRow = position.row - terminal.buffer.active.viewportY;
+  if (
+    viewportRow < 0 ||
+    viewportRow >= terminal.rows ||
+    terminal.cols <= 0 ||
+    terminal.rows <= 0
+  ) {
+    return null;
+  }
+
+  const boundaryColumn =
+    edge === "start" ? position.column : position.column + 1;
+  return {
+    cellHeight: screenRect.height / terminal.rows,
+    x:
+      screenRect.left -
+      containerRect.left +
+      (boundaryColumn / terminal.cols) * screenRect.width,
+    y:
+      screenRect.top -
+      containerRect.top +
+      (viewportRow / terminal.rows) * screenRect.height,
+  };
+}
+
+export function moveTerminalSelectionHandle(
+  handle: TerminalSelectionHandle,
+  range: TerminalBufferCellRange,
+  next: TerminalBufferCellPosition,
+  cols: number,
+): TerminalSelectionHandleMove {
+  if (handle === "start") {
+    if (compareTerminalBufferCells(next, range.end, cols) <= 0) {
+      return { handle, range: { ...range, start: next } };
+    }
+    return {
+      handle: "end",
+      range: { end: next, start: range.end },
+    };
+  }
+
+  if (compareTerminalBufferCells(next, range.start, cols) >= 0) {
+    return { handle, range: { ...range, end: next } };
+  }
+  return {
+    handle: "start",
+    range: { end: range.start, start: next },
+  };
+}
+
+export function terminalTouchSelectionRect({
+  range,
+  screenRect,
+  terminal,
+}: TerminalTouchSelectionRectArgs): TerminalTouchSelectionRect | null {
+  const startRow = range.start.row - terminal.buffer.active.viewportY;
+  const endRow = range.end.row - terminal.buffer.active.viewportY;
+  if (
+    terminal.cols <= 0 ||
+    terminal.rows <= 0 ||
+    screenRect.width <= 0 ||
+    screenRect.height <= 0 ||
+    startRow < 0 ||
+    endRow >= terminal.rows
+  ) {
+    return null;
+  }
+
+  const cellWidth = screenRect.width / terminal.cols;
+  const cellHeight = screenRect.height / terminal.rows;
+  const singleRow = range.start.row === range.end.row;
+  const left = singleRow
+    ? screenRect.left + range.start.column * cellWidth
+    : screenRect.left;
+  const right = singleRow
+    ? screenRect.left + (range.end.column + 1) * cellWidth
+    : screenRect.left + screenRect.width;
+  const top = screenRect.top + startRow * cellHeight - 24;
+  const bottom = screenRect.top + (endRow + 1) * cellHeight + 24;
+
+  return {
+    bottom,
+    height: bottom - top,
+    left,
+    right,
+    top,
+    width: right - left,
+  };
+}
+
+export function terminalTouchSelectionAnchorFromPoint(
+  point: TerminalSelectionAnchorPoint,
+): TerminalSelectionAnchor {
+  if (point.y >= TERMINAL_TOUCH_SELECTION_MENU_MIN_TOP_SPACE_PX) {
+    return {
+      point: {
+        x: point.x,
+        y: point.y - TERMINAL_TOUCH_SELECTION_MENU_CLEARANCE_PX,
+      },
+      side: "top",
+    };
+  }
+  return {
+    point: {
+      x: point.x,
+      y: point.y + TERMINAL_TOUCH_SELECTION_MENU_CLEARANCE_PX,
+    },
+    side: "bottom",
+  };
+}
+
+export function resolveTerminalTouchTapAction({
+  hasSelection,
+  isKeyboardVisible,
+  isUrl,
+}: ResolveTerminalTouchTapActionArgs): TerminalTouchTapAction {
+  if (isUrl) {
+    return "open-url";
+  }
+  if (hasSelection) {
+    return "dismiss-selection";
+  }
+  return isKeyboardVisible ? "show-paste" : "focus";
+}
+
+export function isTerminalSoftwareKeyboardVisible({
+  layoutViewportHeight,
+  visualViewportHeight,
+  visualViewportOffsetTop,
+}: TerminalSoftwareKeyboardVisibilityArgs): boolean {
+  return (
+    layoutViewportHeight - visualViewportHeight - visualViewportOffsetTop >=
+    TERMINAL_SOFTWARE_KEYBOARD_MIN_HEIGHT_PX
+  );
+}
+
+export function findTerminalUrlAtCell(
+  buffer: IBuffer,
+  cols: number,
+  position: TerminalBufferCellPosition,
+): string | null {
+  let firstRow = position.row;
+  while (firstRow > 0 && buffer.getLine(firstRow)?.isWrapped) {
+    firstRow -= 1;
+  }
+
+  let lastRow = position.row;
+  while (
+    lastRow + 1 < buffer.length &&
+    buffer.getLine(lastRow + 1)?.isWrapped
+  ) {
+    lastRow += 1;
+  }
+
+  let text = "";
+  let targetOffset: number | null = null;
+  for (let row = firstRow; row <= lastRow; row += 1) {
+    const line = buffer.getLine(row);
+    if (!line) {
+      continue;
+    }
+    for (let column = 0; column < Math.min(cols, line.length); column += 1) {
+      const cell = line.getCell(column);
+      if (!cell || cell.getWidth() === 0) {
+        continue;
+      }
+      if (row === position.row && column === position.column) {
+        targetOffset = text.length;
+      }
+      text += cell.getChars() || " ";
+    }
+  }
+
+  if (targetOffset === null) {
+    return null;
+  }
+
+  const urlPattern =
+    /(https?):[/]{2}[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~\[\]`()<>]/gi;
+  for (const match of text.matchAll(urlPattern)) {
+    const start = match.index;
+    const url = match[0];
+    if (targetOffset >= start && targetOffset < start + url.length) {
+      return url;
+    }
+  }
+  return null;
+}
+
+function terminalBufferCellFromPointer(
+  terminal: XTermTerminal,
+  event: Pick<MouseEvent, "clientX" | "clientY">,
+  clampToScreen = false,
+): TerminalBufferCellPosition | null {
+  const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
+  if (!screen) {
+    return null;
+  }
+  const screenRect = screen.getBoundingClientRect();
+  return terminalBufferCellFromScreenPoint({
+    clientX: clampToScreen
+      ? Math.min(screenRect.right, Math.max(screenRect.left, event.clientX))
+      : event.clientX,
+    clientY: clampToScreen
+      ? Math.min(screenRect.bottom, Math.max(screenRect.top, event.clientY))
+      : event.clientY,
+    cols: terminal.cols,
+    rows: terminal.rows,
+    screenRect,
+    viewportY: terminal.buffer.active.viewportY,
+  });
+}
+
+function terminalCursorScreenPointFromTerminal(
+  terminal: XTermTerminal,
+): TerminalSelectionAnchorPoint | null {
+  const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
+  if (!screen) {
+    return null;
+  }
+
+  const buffer = terminal.buffer.active;
+  return terminalCursorScreenPoint({
+    baseY: buffer.baseY,
+    cols: terminal.cols,
+    cursorX: buffer.cursorX,
+    cursorY: buffer.cursorY,
+    rows: terminal.rows,
+    screenRect: screen.getBoundingClientRect(),
+    viewportY: buffer.viewportY,
+  });
+}
+
+function pointerMovedPastTapThreshold(
+  start: TerminalSelectionAnchorPoint | null,
+  end: TerminalSelectionAnchorPoint | null,
+): boolean {
+  if (!start || !end) {
+    return true;
+  }
+  return (
+    Math.hypot(end.x - start.x, end.y - start.y) >
+    TERMINAL_TOUCH_TAP_MOVEMENT_THRESHOLD_PX
+  );
+}
+
 function buildTerminalSelection({
   anchor,
   containerElement,
+  rect,
   text,
 }: {
   anchor: TerminalSelectionAnchor | null;
   containerElement: HTMLElement;
+  rect?: DOMRect;
   text: string;
 }): MessageProseSelection | null {
   const trimmedText = text.trim();
@@ -332,15 +856,117 @@ function buildTerminalSelection({
   const selection: MessageProseSelection = {
     text: trimmedText,
     rect:
-      anchor === null
+      rect ??
+      (anchor === null
         ? containerElement.getBoundingClientRect()
-        : new DOMRect(anchor.point.x, anchor.point.y, 0, 0),
+        : new DOMRect(anchor.point.x, anchor.point.y, 0, 0)),
   };
-  if (anchor !== null) {
+  if (anchor !== null && rect === undefined) {
     selection.anchorPoint = anchor.point;
     selection.anchorSide = anchor.side;
   }
   return selection;
+}
+
+function TerminalPasteMenu({
+  anchor,
+  onDismiss,
+  onPaste,
+}: {
+  anchor: TerminalSelectionAnchor | null;
+  onDismiss: () => void;
+  onPaste: () => void;
+}) {
+  const portalScopeProps = usePortalScopeProps();
+  const ignoreNextClickRef = useRef(false);
+  const anchorLeft = anchor?.point.x ?? 0;
+  const anchorTop = anchor?.point.y ?? 0;
+  const virtualAnchor = useMemo(
+    () => ({
+      getBoundingClientRect: () => new DOMRect(anchorLeft, anchorTop, 0, 0),
+    }),
+    [anchorLeft, anchorTop],
+  );
+  const virtualAnchorRef = useMemo(
+    () => ({ current: virtualAnchor }),
+    [virtualAnchor],
+  );
+
+  useEffect(() => {
+    if (!anchor) {
+      return;
+    }
+    const dismiss = () => onDismiss();
+    window.addEventListener("resize", dismiss);
+    return () => window.removeEventListener("resize", dismiss);
+  }, [anchor, onDismiss]);
+
+  if (!anchor) {
+    return null;
+  }
+
+  const activate = () => {
+    onDismiss();
+    onPaste();
+  };
+
+  return (
+    <PopoverPrimitive.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) {
+          onDismiss();
+        }
+      }}
+    >
+      <PopoverPrimitive.Anchor virtualRef={virtualAnchorRef} />
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          {...portalScopeProps}
+          side={anchor.side}
+          align="center"
+          sideOffset={6}
+          collisionPadding={8}
+          className="z-50 rounded-md border bg-popover p-0.5 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95"
+          onPointerDown={(event) => event.stopPropagation()}
+          onPointerUp={(event) => event.stopPropagation()}
+          onEscapeKeyDown={onDismiss}
+          onOpenAutoFocus={(event) => event.preventDefault()}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+        >
+          <button
+            type="button"
+            className="inline-flex min-h-8 cursor-pointer select-none items-center rounded px-3 text-xs text-foreground transition-colors hover:bg-surface-recessed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.pointerType !== "mouse") {
+                ignoreNextClickRef.current = true;
+              }
+            }}
+            onPointerUp={(event) => {
+              event.stopPropagation();
+              if (event.pointerType !== "mouse" && ignoreNextClickRef.current) {
+                activate();
+              }
+            }}
+            onPointerCancel={() => {
+              ignoreNextClickRef.current = false;
+            }}
+            onClick={() => {
+              if (ignoreNextClickRef.current) {
+                ignoreNextClickRef.current = false;
+                return;
+              }
+              activate();
+            }}
+          >
+            Paste
+          </button>
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
+  );
 }
 
 function writeTerminalStatus({
@@ -468,6 +1094,10 @@ export function ThreadTerminalView({
 }: ThreadTerminalViewProps) {
   const [activeSelection, setActiveSelection] =
     useState<MessageProseSelection | null>(null);
+  const [touchSelectionHandles, setTouchSelectionHandles] =
+    useState<TerminalSelectionHandles | null>(null);
+  const [pasteAnchor, setPasteAnchor] =
+    useState<TerminalSelectionAnchor | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<XTermTerminal | null>(null);
   const pointerIsDownRef = useRef(false);
@@ -477,6 +1107,11 @@ export function ThreadTerminalView({
   const lastPointerReleaseAnchorRef = useRef<TerminalSelectionAnchor | null>(
     null,
   );
+  const touchLongPressTimerRef = useRef<number | null>(null);
+  const touchLongPressActivatedRef = useRef(false);
+  const touchSelectionRangeRef = useRef<TerminalBufferCellRange | null>(null);
+  const touchSelectionHandleDragRef =
+    useRef<TerminalSelectionHandleDrag | null>(null);
   const onSessionChangeRef = useRef<
     ((session: TerminalSession) => void) | undefined
   >(onSessionChange);
@@ -517,20 +1152,92 @@ export function ThreadTerminalView({
         setActiveSelection(null);
         return;
       }
+      const screen =
+        terminal.element?.querySelector<HTMLElement>(".xterm-screen");
+      const range = touchSelectionRangeRef.current;
+      const selectionRect =
+        screen && range
+          ? terminalTouchSelectionRect({
+              range,
+              screenRect: screen.getBoundingClientRect(),
+              terminal,
+            })
+          : null;
+      const rect = selectionRect
+        ? new DOMRect(
+            selectionRect.left,
+            selectionRect.top,
+            selectionRect.width,
+            selectionRect.height,
+          )
+        : undefined;
       setActiveSelection(
         buildTerminalSelection({
           anchor,
           containerElement: container,
+          rect,
           text: terminal.getSelection(),
         }),
       );
+      setPasteAnchor(null);
     },
     [],
   );
 
+  const syncTouchSelectionHandles = useCallback(() => {
+    const terminal = terminalRef.current;
+    const container = containerRef.current;
+    const range = touchSelectionRangeRef.current;
+    const screen =
+      terminal?.element?.querySelector<HTMLElement>(".xterm-screen");
+    if (!terminal || !container || !range || !screen) {
+      setTouchSelectionHandles(null);
+      return;
+    }
+
+    const containerRect = container.parentElement?.getBoundingClientRect();
+    if (!containerRect) {
+      setTouchSelectionHandles(null);
+      return;
+    }
+    const screenRect = screen.getBoundingClientRect();
+    const start = terminalSelectionHandlePoint({
+      containerRect,
+      edge: "start",
+      position: range.start,
+      screenRect,
+      terminal,
+    });
+    const end = terminalSelectionHandlePoint({
+      containerRect,
+      edge: "end",
+      position: range.end,
+      screenRect,
+      terminal,
+    });
+    setTouchSelectionHandles(start && end ? { end, start } : null);
+  }, []);
+
+  const cancelTouchLongPress = useCallback(() => {
+    if (touchLongPressTimerRef.current !== null) {
+      window.clearTimeout(touchLongPressTimerRef.current);
+      touchLongPressTimerRef.current = null;
+    }
+  }, []);
+
   const clearTerminalSelection = useCallback(() => {
+    cancelTouchLongPress();
     terminalRef.current?.clearSelection();
+    touchSelectionRangeRef.current = null;
+    touchSelectionHandleDragRef.current = null;
+    touchLongPressActivatedRef.current = false;
+    setTouchSelectionHandles(null);
     setActiveSelection(null);
+    setPasteAnchor(null);
+  }, [cancelTouchLongPress]);
+
+  const dismissTerminalPasteMenu = useCallback(() => {
+    setPasteAnchor(null);
   }, []);
 
   const handleSelectionAddToChat = useCallback(
@@ -541,42 +1248,303 @@ export function ThreadTerminalView({
     [clearTerminalSelection, onSelectionAddToChat],
   );
 
+  const handleSelectionCopy = useCallback(
+    (text: string) => {
+      void copyToClipboardWithToast(text, {
+        successMessage: "Copied terminal text",
+      });
+      clearTerminalSelection();
+    },
+    [clearTerminalSelection],
+  );
+
+  const focusTerminalForTouchInput = useCallback((reopenKeyboard = false) => {
+    const terminal = terminalRef.current;
+    if (!terminal) {
+      return;
+    }
+    terminal.scrollToBottom();
+    if (reopenKeyboard && terminal.textarea === document.activeElement) {
+      terminal.blur();
+    }
+    terminal.focus();
+    scheduleFitRef.current?.();
+  }, []);
+
+  const handleTerminalPaste = useCallback(async () => {
+    const terminal = terminalRef.current;
+    if (!terminal || sessionStatusRef.current !== "running") {
+      return;
+    }
+    focusTerminalForTouchInput();
+    if (!navigator.clipboard?.readText) {
+      appToast.error("Clipboard access is unavailable");
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.length === 0) {
+        return;
+      }
+      terminal.paste(text);
+      terminal.scrollToBottom();
+    } catch {
+      appToast.error("Couldn’t read the clipboard");
+    }
+  }, [focusTerminalForTouchInput]);
+
   const handleTerminalPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       pointerIsDownRef.current = true;
       pointerStartPointRef.current =
         terminalSelectionAnchorPointFromEvent(event);
+      touchLongPressActivatedRef.current = false;
+      if (event.pointerType !== "touch") {
+        return;
+      }
+
+      cancelTouchLongPress();
+      setPasteAnchor(null);
+      const target = event.currentTarget;
+      const pointerId = event.pointerId;
+      const point = terminalSelectionAnchorPointFromEvent(event);
+      touchLongPressTimerRef.current = window.setTimeout(() => {
+        touchLongPressTimerRef.current = null;
+        const terminal = terminalRef.current;
+        const cell = terminal
+          ? terminalBufferCellFromPointer(terminal, event)
+          : null;
+        const range =
+          terminal && cell
+            ? terminalWordRangeAtCell(
+                terminal.buffer.active,
+                terminal.cols,
+                cell,
+              )
+            : null;
+        if (!terminal || !range || !point) {
+          return;
+        }
+
+        touchLongPressActivatedRef.current = true;
+        touchSelectionRangeRef.current = range;
+        target.setPointerCapture(pointerId);
+        const selection = terminalSelectionRangeFromCells(
+          range.start,
+          range.end,
+          terminal.cols,
+        );
+        terminal.select(selection.column, selection.row, selection.length);
+        syncTouchSelectionHandles();
+        reportTerminalSelection(terminalTouchSelectionAnchorFromPoint(point));
+      }, TERMINAL_TOUCH_LONG_PRESS_DELAY_MS);
     },
-    [],
+    [cancelTouchLongPress, reportTerminalSelection, syncTouchSelectionHandles],
+  );
+
+  const handleTerminalPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (
+        event.pointerType === "touch" &&
+        pointerMovedPastTapThreshold(
+          pointerStartPointRef.current,
+          terminalSelectionAnchorPointFromEvent(event),
+        )
+      ) {
+        cancelTouchLongPress();
+      }
+    },
+    [cancelTouchLongPress],
   );
 
   const handleTerminalPointerRelease = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      const pointerStartPoint = pointerStartPointRef.current;
       const anchor = terminalSelectionAnchorFromPointerRelease(
-        pointerStartPointRef.current,
+        pointerStartPoint,
         event,
       );
       lastPointerReleaseAnchorRef.current = anchor;
       pointerIsDownRef.current = false;
       pointerStartPointRef.current = null;
+      cancelTouchLongPress();
+      if (touchLongPressActivatedRef.current) {
+        touchLongPressActivatedRef.current = false;
+        event.preventDefault();
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } else if (event.pointerType === "touch") {
+        if (
+          pointerMovedPastTapThreshold(
+            pointerStartPoint,
+            terminalSelectionAnchorPointFromEvent(event),
+          )
+        ) {
+          syncTouchSelectionHandles();
+          return;
+        }
+        const terminal = terminalRef.current;
+        const cell = terminal
+          ? terminalBufferCellFromPointer(terminal, event)
+          : null;
+        const uri =
+          terminal && cell
+            ? findTerminalUrlAtCell(terminal.buffer.active, terminal.cols, cell)
+            : null;
+        const action = resolveTerminalTouchTapAction({
+          hasSelection: Boolean(
+            terminal?.hasSelection() || touchSelectionRangeRef.current,
+          ),
+          isKeyboardVisible: window.visualViewport
+            ? isTerminalSoftwareKeyboardVisible({
+                layoutViewportHeight: window.innerHeight,
+                visualViewportHeight: window.visualViewport.height,
+                visualViewportOffsetTop: window.visualViewport.offsetTop,
+              })
+            : false,
+          isUrl: uri !== null,
+        });
+        switch (action) {
+          case "open-url":
+            event.preventDefault();
+            if (uri && !onOpenLinkRef.current({ href: uri })) {
+              openUrlInExternalBrowser(uri);
+            }
+            clearTerminalSelection();
+            return;
+          case "dismiss-selection":
+            clearTerminalSelection();
+            return;
+          case "focus":
+            focusTerminalForTouchInput(true);
+            return;
+          case "show-paste": {
+            const point =
+              (terminal
+                ? terminalCursorScreenPointFromTerminal(terminal)
+                : null) ?? terminalSelectionAnchorPointFromEvent(event);
+            if (point) {
+              setPasteAnchor({ point, side: "top" });
+            }
+            return;
+          }
+        }
+      }
       window.requestAnimationFrame(() => {
         reportTerminalSelection(anchor);
+        syncTouchSelectionHandles();
       });
     },
-    [reportTerminalSelection],
+    [
+      cancelTouchLongPress,
+      clearTerminalSelection,
+      focusTerminalForTouchInput,
+      reportTerminalSelection,
+      syncTouchSelectionHandles,
+    ],
   );
 
   const handleTerminalPointerCancel = useCallback(() => {
+    cancelTouchLongPress();
     pointerIsDownRef.current = false;
     pointerStartPointRef.current = null;
+    touchLongPressActivatedRef.current = false;
     window.requestAnimationFrame(() => {
       reportTerminalSelection(lastPointerReleaseAnchorRef.current);
+      syncTouchSelectionHandles();
     });
-  }, [reportTerminalSelection]);
+  }, [
+    cancelTouchLongPress,
+    reportTerminalSelection,
+    syncTouchSelectionHandles,
+  ]);
+
+  const handleSelectionHandlePointerDown = useCallback(
+    (
+      handle: TerminalSelectionHandle,
+      event: ReactPointerEvent<HTMLButtonElement>,
+    ) => {
+      event.preventDefault();
+      event.stopPropagation();
+      pointerIsDownRef.current = true;
+      touchSelectionHandleDragRef.current = {
+        handle,
+        pointerId: event.pointerId,
+      };
+      setActiveSelection(null);
+      event.currentTarget.setPointerCapture(event.pointerId);
+    },
+    [],
+  );
+
+  const handleSelectionHandlePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      const drag = touchSelectionHandleDragRef.current;
+      const terminal = terminalRef.current;
+      const range = touchSelectionRangeRef.current;
+      if (!drag || !terminal || !range || drag.pointerId !== event.pointerId) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      const next = terminalBufferCellFromPointer(terminal, event, true);
+      if (!next) {
+        return;
+      }
+      const moved = moveTerminalSelectionHandle(
+        drag.handle,
+        range,
+        next,
+        terminal.cols,
+      );
+      drag.handle = moved.handle;
+      const updatedRange = moved.range;
+
+      touchSelectionRangeRef.current = updatedRange;
+      const selection = terminalSelectionRangeFromCells(
+        updatedRange.start,
+        updatedRange.end,
+        terminal.cols,
+      );
+      terminal.select(selection.column, selection.row, selection.length);
+      syncTouchSelectionHandles();
+    },
+    [syncTouchSelectionHandles],
+  );
+
+  const handleSelectionHandlePointerRelease = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      const drag = touchSelectionHandleDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      touchSelectionHandleDragRef.current = null;
+      pointerIsDownRef.current = false;
+      lastPointerReleaseAnchorRef.current =
+        terminalTouchSelectionAnchorFromPoint({
+          x: event.clientX,
+          y: event.clientY,
+        });
+      reportTerminalSelection(lastPointerReleaseAnchorRef.current);
+      syncTouchSelectionHandles();
+    },
+    [reportTerminalSelection, syncTouchSelectionHandles],
+  );
 
   useEffect(() => {
+    cancelTouchLongPress();
+    touchSelectionRangeRef.current = null;
+    setTouchSelectionHandles(null);
     setActiveSelection(null);
-  }, [session.id]);
+    setPasteAnchor(null);
+  }, [cancelTouchLongPress, session.id]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -596,6 +1564,9 @@ export function ThreadTerminalView({
     let selectionAnimationFrame: number | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let selectionChangeDisposable: { dispose: () => void } | null = null;
+    let scrollDisposable: { dispose: () => void } | null = null;
+    let removeTerminalFocusListener: (() => void) | null = null;
+    let removeVisualViewportListener: (() => void) | null = null;
 
     async function mountTerminal(
       containerElement: HTMLDivElement,
@@ -667,6 +1638,10 @@ export function ThreadTerminalView({
         }
         fitAddon.fit();
         transport?.sendResize(terminal.cols, terminal.rows);
+        if (document.activeElement === terminal.textarea) {
+          terminal.scrollToBottom();
+        }
+        syncTouchSelectionHandles();
       };
       const scheduleFit: TerminalFitScheduler = () => {
         if (resizeAnimationFrame !== null) {
@@ -751,6 +1726,7 @@ export function ThreadTerminalView({
       const sendTerminalInput = (dataBase64: string) =>
         activeTransport.sendInput(dataBase64);
       activeTerminal.onData((data) => {
+        setPasteAnchor(null);
         forwardTerminalData({
           data,
           onInput: sendTerminalInput,
@@ -780,6 +1756,37 @@ export function ThreadTerminalView({
       selectionChangeDisposable = activeTerminal.onSelectionChange(
         scheduleSelectionReport,
       );
+      const terminalTextarea = activeTerminal.textarea;
+      if (terminalTextarea) {
+        const handleTerminalFocus = () => scheduleFit();
+        terminalTextarea.addEventListener("focus", handleTerminalFocus);
+        removeTerminalFocusListener = () => {
+          terminalTextarea.removeEventListener("focus", handleTerminalFocus);
+        };
+      }
+      scrollDisposable = activeTerminal.onScroll(() => {
+        syncTouchSelectionHandles();
+      });
+      const visualViewport = window.visualViewport;
+      if (visualViewport) {
+        const handleVisualViewportChange = () => {
+          if (document.activeElement === activeTerminal.textarea) {
+            scheduleFit();
+          }
+        };
+        visualViewport.addEventListener("resize", handleVisualViewportChange);
+        visualViewport.addEventListener("scroll", handleVisualViewportChange);
+        removeVisualViewportListener = () => {
+          visualViewport.removeEventListener(
+            "resize",
+            handleVisualViewportChange,
+          );
+          visualViewport.removeEventListener(
+            "scroll",
+            handleVisualViewportChange,
+          );
+        };
+      }
 
       resizeObserver = new ResizeObserver((entries) => {
         if (!hasVisibleTerminalSize({ containerElement, entries })) {
@@ -807,12 +1814,27 @@ export function ThreadTerminalView({
       }
       resizeObserver?.disconnect();
       selectionChangeDisposable?.dispose();
+      scrollDisposable?.dispose();
+      removeTerminalFocusListener?.();
+      removeVisualViewportListener?.();
       transport?.dispose();
       terminal?.dispose();
       terminalRef.current = null;
       scheduleFitRef.current = null;
     };
-  }, [reportTerminalSelection, session.id, session.threadId]);
+  }, [
+    reportTerminalSelection,
+    session.id,
+    session.threadId,
+    syncTouchSelectionHandles,
+  ]);
+
+  useEffect(
+    () => () => {
+      cancelTouchLongPress();
+    },
+    [cancelTouchLongPress],
+  );
 
   useEffect(() => {
     if (!isPanelOpen) {
@@ -844,17 +1866,62 @@ export function ThreadTerminalView({
 
   return (
     <div
-      className="h-full min-h-0 w-full overflow-hidden bg-sidebar p-2"
+      className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-sidebar p-2"
       onPointerDown={handleTerminalPointerDown}
+      onPointerMove={handleTerminalPointerMove}
       onPointerUp={handleTerminalPointerRelease}
       onPointerCancel={handleTerminalPointerCancel}
     >
       <div
         ref={containerRef}
-        className="h-full min-h-0 w-full overflow-hidden"
+        className="min-h-0 w-full flex-1 overflow-hidden"
+      />
+      {touchSelectionHandles ? (
+        <>
+          {(["start", "end"] as const).map((handle) => {
+            const point = touchSelectionHandles[handle];
+            return (
+              <button
+                key={handle}
+                type="button"
+                aria-label={`Adjust selection ${handle}`}
+                className="absolute z-20 w-10 -translate-x-1/2 touch-none bg-transparent md:hidden"
+                style={{
+                  height: point.cellHeight + 24,
+                  left: point.x,
+                  top: handle === "start" ? point.y - 24 : point.y,
+                }}
+                onPointerDown={(event) =>
+                  handleSelectionHandlePointerDown(handle, event)
+                }
+                onPointerMove={handleSelectionHandlePointerMove}
+                onPointerUp={handleSelectionHandlePointerRelease}
+                onPointerCancel={handleSelectionHandlePointerRelease}
+              >
+                {handle === "start" ? (
+                  <>
+                    <span className="absolute bottom-0 left-1/2 top-1.5 w-0.5 -translate-x-1/2 bg-primary" />
+                    <span className="absolute left-1/2 top-0 size-3 -translate-x-1/2 rounded-full bg-primary ring-2 ring-sidebar" />
+                  </>
+                ) : (
+                  <>
+                    <span className="absolute bottom-1.5 left-1/2 top-0 w-0.5 -translate-x-1/2 bg-primary" />
+                    <span className="absolute bottom-0 left-1/2 size-3 -translate-x-1/2 rounded-full bg-primary ring-2 ring-sidebar" />
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </>
+      ) : null}
+      <TerminalPasteMenu
+        anchor={pasteAnchor}
+        onDismiss={dismissTerminalPasteMenu}
+        onPaste={() => void handleTerminalPaste()}
       />
       <TimelineSelectionMenu
         selection={activeSelection}
+        onCopy={handleSelectionCopy}
         onAddToChat={
           onSelectionAddToChat === undefined
             ? undefined

@@ -24,6 +24,7 @@ type DrawerShellCallback = (open: boolean) => void;
 
 const drawerShellState = vi.hoisted(() => ({
   onContentAnimationEnd: undefined as DrawerShellCallback | undefined,
+  repositionInputs: false,
 }));
 
 vi.mock("@/lib/browser-view-bounds-sync", () => ({
@@ -79,12 +80,15 @@ vi.mock("@bb/shared-ui/responsive-overlay", async () => {
     children,
     onContentAnimationEnd,
     open,
+    repositionInputs,
   }: {
     children?: ReactNode;
     onContentAnimationEnd?: DrawerShellCallback;
     open: boolean;
+    repositionInputs?: boolean;
   }) => {
     drawerShellState.onContentAnimationEnd = onContentAnimationEnd;
+    drawerShellState.repositionInputs = repositionInputs ?? true;
     return React.createElement(
       "div",
       {
@@ -179,6 +183,7 @@ interface QueuedAnimationFrames {
 }
 
 interface RenderThreadDetailArgs {
+  activeTabKind?: "terminal";
   isFocusedHosted?: boolean;
   isCompactViewport: boolean;
   isSecondaryPanelOpen: boolean;
@@ -313,6 +318,7 @@ function createBrowserDeckRenderer(order?: string[]): RenderBrowserDeck {
 }
 
 function createProps({
+  activeTabKind,
   isSecondaryPanelOpen,
   renderBrowserDeck,
   threadId,
@@ -355,7 +361,14 @@ function createProps({
     onToggleSecondaryPanel: noop,
     renderHostedPanel: (panel) => panel,
     secondaryPanel: {
-      activeTab: null,
+      activeTab:
+        activeTabKind === "terminal"
+          ? {
+              id: "terminal:term-1",
+              kind: "terminal",
+              terminalId: "term-1",
+            }
+          : null,
       canUseGitUi: false,
       fileTabs: [],
       isBrowserTabActive: true,
@@ -400,6 +413,7 @@ function renderThreadDetail(args: RenderThreadDetailArgs) {
       >
         <ThreadDetailSecondaryContent
           {...createProps({
+            activeTabKind: renderArgs.activeTabKind,
             isSecondaryPanelOpen: renderArgs.isSecondaryPanelOpen,
             renderBrowserDeck: renderArgs.renderBrowserDeck,
             threadId: renderArgs.threadId,
@@ -422,6 +436,7 @@ function renderThreadDetail(args: RenderThreadDetailArgs) {
           >
             <ThreadDetailSecondaryContent
               {...createProps({
+                activeTabKind: renderArgs.activeTabKind,
                 isSecondaryPanelOpen: renderArgs.isSecondaryPanelOpen,
                 renderBrowserDeck: renderArgs.renderBrowserDeck,
                 threadId: renderArgs.threadId,
@@ -457,6 +472,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
   drawerShellState.onContentAnimationEnd = undefined;
+  drawerShellState.repositionInputs = false;
 });
 
 beforeEach(() => {
@@ -465,6 +481,29 @@ beforeEach(() => {
 });
 
 describe("ThreadDetailSecondaryContent compact drawer settling", () => {
+  it("lets the terminal drawer follow the software keyboard viewport", () => {
+    renderThreadDetail({
+      activeTabKind: "terminal",
+      isCompactViewport: true,
+      isSecondaryPanelOpen: true,
+      renderBrowserDeck: createBrowserDeckRenderer(),
+      threadId: "thread-1",
+    });
+
+    expect(drawerShellState.repositionInputs).toBe(true);
+  });
+
+  it("keeps parent input repositioning disabled for non-terminal tabs", () => {
+    renderThreadDetail({
+      isCompactViewport: true,
+      isSecondaryPanelOpen: true,
+      renderBrowserDeck: createBrowserDeckRenderer(),
+      threadId: "thread-1",
+    });
+
+    expect(drawerShellState.repositionInputs).toBe(false);
+  });
+
   it("keeps the standalone panel hide control in the panel toolbar", () => {
     renderThreadDetail({
       isCompactViewport: false,
