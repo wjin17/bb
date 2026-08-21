@@ -1,12 +1,13 @@
 /**
- * The one ProviderAdapter for protocol-pure bridges.
+ * The one adapter the runtime drives: the Provider Bridge Protocol speaker.
  *
  * A bridge that speaks the canonical Provider Bridge Protocol
  * (@bb/provider-bridge-protocol) needs no bespoke adapter: commands map to
  * canonical methods, events arrive as already-translated ThreadEvents, and
  * session-behavior capabilities come from the initialize handshake — captured
- * here per process and consulted for gated methods, so a method a bridge did
- * not advertise is never sent.
+ * here per process and consulted for gated session methods. Sessionless
+ * maintenance methods are gated by the provider registration before a command
+ * reaches this adapter.
  *
  * This adapter never diffs execution options (`classifyExecutionSettingsChange`
  * always reports "live"): options ride every command and the bridge
@@ -14,27 +15,38 @@
  * `session/replaced` notification.
  */
 import type {
+  AvailableModel,
   ProviderCapabilities,
   ProviderFork,
   ThreadEvent,
 } from "@bb/domain";
 import { PROVIDER_FORK_VALUES } from "@bb/domain";
-import { pendingInteractionPayloadSchema, threadEventSchema } from "@bb/domain";
+import { pendingInteractionPayloadSchema } from "@bb/domain";
 import {
   BRIDGE_INBOUND_REQUEST_METHODS,
   BRIDGE_NOTIFICATION_METHODS,
   BRIDGE_REQUEST_METHODS,
   bridgeCapabilitiesSchema,
   initializeResultSchema,
+  negotiateGrammarVersion,
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
+  THREAD_DELTA_NOTIFICATION_METHOD,
+  providerRecoveryNotificationSchema,
+  threadDeltaNotificationParamsSchema,
   type BridgeCapabilities,
   type SkillsConfigureRoot,
 } from "@bb/provider-bridge-protocol";
+import {
+  ASSEMBLER_GRAMMAR_VERSIONS,
+  createDeltaAssembler,
+} from "@bb/provider-bridge-protocol/assembler";
 import { z } from "zod";
 import type {
   AdapterCommand,
-  ProviderAdapter,
+  ClassifyProviderExecutionSettingsChangeArgs,
+  ProviderAcceptedCommandTranslationArgs,
   ProviderExecutionContext,
+  ProviderExecutionSettingsChange,
 } from "./provider-adapter.js";
 import type {
   DecodedInteractiveRequest,
@@ -46,25 +58,95 @@ import type {
   ProviderRuntimeEvent,
   BuildInteractiveResponseArgs,
 } from "@bb/provider-bridge-protocol/bridge-kit";
-import { noPreparedProviderCommandDispatch } from "./provider-adapter.js";
+import { decodeNormalizedProviderToolCallRequest } from "@bb/provider-bridge-protocol/bridge-kit";
 import { parseAvailableModelList } from "./shared/available-models.js";
-import type { AgentRuntimeSkillRoot } from "./types.js";
+import type {
+  AgentRuntimeProviderRecoveryHint,
+  AgentRuntimeSkillRoot,
+} from "./types.js";
+
+/** A decoded recovery hint before the runtime stamps the provider id. */
+export type ProviderRecoveryHint = Omit<
+  AgentRuntimeProviderRecoveryHint,
+  "providerId"
+>;
+
+/**
+ * The one adapter the runtime drives: the Provider Bridge Protocol speaker.
+ * Every provider — first-party plugin bridges, the daemon-bundled pi bridge,
+ * third-party plugin bridges, the test harness's scripted echo bridge — runs
+ * behind this contract, so there is no provider-specific implementation and
+ * no interface for one to hide behind. The runtime owns the command plane
+ * (it builds requests through `buildCommandPlan`, sends them, and reads the
+ * results); the adapter owns the wire: the handshake, the `thread/delta`
+ * assembler, the tool-call and interaction codecs.
+ */
+export interface BridgeProtocolAdapter {
+  id: string;
+  capabilities: ProviderCapabilities;
+  /**
+   * Where approval escalation is enforced, as the handshake reported it.
+   * `runtime`: the runtime applies the thread's current policy to every
+   * forwarded request. `provider`: the bridge enforced the policy before
+   * forwarding, so a forwarded approval must not be reclassified against
+   * mutable thread settings.
+   */
+  readonly approvalEnforcedBy: "runtime" | "provider";
+  process: { command: string; args: string[]; env?: Record<string, string> };
+  /**
+   * Classifies execution-setting drift. `live` settings ride the next turn
+   * command; `session` settings require rebuilding the provider session.
+   * Bridges reconcile options internally, so the answer is always `live`.
+   */
+  classifyExecutionSettingsChange(
+    args: ClassifyProviderExecutionSettingsChangeArgs,
+  ): ProviderExecutionSettingsChange;
+  buildCommandPlan(command: AdapterCommand): ProviderCommandPlan;
+  /** The `initialize` handshake, sent before any thread work starts. */
+  buildPostInitializeRequests(): readonly ProviderPostInitializeRequest[];
+  parseModelListResult(result: unknown): {
+    models: AvailableModel[];
+    selectedOnlyModels: AvailableModel[];
+  };
+  /** Assemble a bridge notification into canonical timeline events. */
+  translateEvent(event: ProviderRuntimeEvent): ThreadEvent[];
+  /**
+   * A typed `provider/recovery` hint carried by this notification, or null
+   * for anything else. Decoded here (the adapter owns the wire), forwarded by
+   * the runtime to `onProviderRecovery` — never a timeline event.
+   */
+  decodeRecoveryHint(event: ProviderRuntimeEvent): ProviderRecoveryHint | null;
+  /** Events implied by a successful command; the bridge protocol has none. */
+  translateAcceptedCommand(
+    args: ProviderAcceptedCommandTranslationArgs,
+  ): ThreadEvent[];
+  decodeToolCallRequest(
+    request: ProviderInboundRequest,
+  ): DecodedToolCallRequest | null;
+  decodeInteractiveRequest(
+    request: ProviderInboundRequest,
+  ): DecodedInteractiveRequest | null;
+  buildInteractiveResponse(
+    args: BuildInteractiveResponseArgs,
+  ): ProviderInteractiveResponse;
+}
 
 /**
  * A bridge adapter is built from the provider's DECLARED capabilities, which
  * name the fork ladder directly ({@link ProviderFork}) rather than the two
  * booleans clients gate on. The adapter projects those booleans onto its
- * public {@link ProviderAdapter.capabilities}, and keeps the ladder to bound
- * what the initialize handshake may claim.
+ * public {@link BridgeProtocolAdapter.capabilities}, and keeps the ladder to
+ * bound what the initialize handshake may claim.
  */
-export interface BridgeAdapterCapabilities
-  extends Omit<ProviderCapabilities, "supportsFork" | "supportsSessionRewind"> {
+interface BridgeAdapterCapabilities extends Omit<
+  ProviderCapabilities,
+  "supportsFork" | "supportsSessionRewind"
+> {
   fork: ProviderFork;
 }
 
-export interface BridgeProtocolAdapterOptions {
+interface BridgeProtocolAdapterOptions {
   id: string;
-  displayName: string;
   capabilities: BridgeAdapterCapabilities;
   process: { command: string; args: string[]; env?: Record<string, string> };
   /**
@@ -76,20 +158,12 @@ export interface BridgeProtocolAdapterOptions {
   staticProviderOptions?: Record<string, unknown>;
 }
 
-const threadEventNotificationParamsSchema = z
-  .object({ threadId: z.string().min(1), event: threadEventSchema })
-  .passthrough();
-
 const threadIdentityNotificationParamsSchema = z
   .object({
     threadId: z.string().min(1),
     providerThreadId: z.string().min(1),
     sessionRestorable: z.boolean().optional(),
   })
-  .passthrough();
-
-const threadOpenWorkNotificationParamsSchema = z
-  .object({ threadId: z.string().min(1), open: z.boolean() })
   .passthrough();
 
 const sessionReplacedNotificationParamsSchema = z
@@ -109,27 +183,30 @@ const errorNotificationParamsSchema = z
   })
   .passthrough();
 
-const toolCallParamsSchema = z.object({
-  providerThreadId: z.string().min(1),
-  threadId: z.string().min(1).optional(),
-  turnId: z.union([z.string().min(1), z.null()]),
-  callId: z.string().min(1),
-  tool: z.string().min(1),
-  arguments: z.unknown(),
-});
-
 const interactionRequestParamsSchema = z.object({
   providerThreadId: z.string().min(1),
   threadId: z.string().min(1).optional(),
   turnId: z.union([z.string().min(1), z.null()]),
   payload: pendingInteractionPayloadSchema,
+  /**
+   * The request's ids are provider-native (a thread/delta bridge holds no bb
+   * ids): translate the turn id and approval-subject item ids through the
+   * delta assembler's maps so the app sees the timeline's own ids.
+   */
+  providerNativeIds: z.boolean().optional(),
 });
+
+/** The provider-native-id marker on a normalized tool-call request. */
+const providerNativeIdsParamsSchema = z
+  .object({ providerNativeIds: z.boolean().optional() })
+  .passthrough();
 
 /**
  * Execution options → canonical wire options. Core execution fields map
- * one-to-one; every field the shared context still carries for a specific
- * provider travels in the opaque `providerOptions` bag so nothing is lost
- * while the migration is in flight.
+ * one-to-one; the plugin-derived `providerOptions` bag is merged over the
+ * bridge's static options (declared `experimental_bridgeOptions`, the ACP
+ * launch spec, the environment's extra write roots) so the bridge reads one
+ * bag.
  */
 function toBridgeWireOptions(
   options: ProviderExecutionContext,
@@ -139,27 +216,23 @@ function toBridgeWireOptions(
     model,
     serviceTier,
     reasoningLevel,
+    promptMode,
     instructions,
     envVars,
     permissionMode,
     permissionScope,
     approvalReviewer,
     permissionEscalation,
-    skillRoots: _skillRoots,
-    ...providerFlavored
   } = options;
   const providerOptions = {
     ...staticProviderOptions,
-    ...Object.fromEntries(
-      Object.entries(providerFlavored).filter(
-        ([, value]) => value !== undefined,
-      ),
-    ),
+    ...options.providerOptions,
   };
   return {
     ...(model !== undefined ? { model } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
     ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
+    ...(promptMode !== undefined ? { promptMode } : {}),
     ...(instructions !== undefined ? { instructions } : {}),
     ...(envVars !== undefined ? { envVars } : {}),
     permissionMode,
@@ -198,7 +271,7 @@ function toBridgeSkillRoots(
 
 export function createBridgeProtocolAdapter(
   options: BridgeProtocolAdapterOptions,
-): ProviderAdapter {
+): BridgeProtocolAdapter {
   let handshake: BridgeCapabilities = bridgeCapabilitiesSchema.parse({});
   const { fork: declaredFork, ...declaredCapabilities } = options.capabilities;
   const capabilities: ProviderCapabilities = {
@@ -218,9 +291,9 @@ export function createBridgeProtocolAdapter(
       ? handshake.fork
       : declaredFork;
   }
-  // Last `thread/openWork` value per bb thread. Level-triggered, so a missed
-  // intermediate notification cannot strand the runtime on a stale answer.
-  const threadIdsWithOpenWork = new Set<string>();
+  // The narrow grammar: bridges emit parsed semantic deltas (`thread/delta`)
+  // and this assembler constructs every canonical timeline event.
+  const deltaAssembler = createDeltaAssembler({ providerId: options.id });
 
   function gate(
     capability: keyof BridgeCapabilities & string,
@@ -232,9 +305,8 @@ export function createBridgeProtocolAdapter(
     return { kind: "noop", reason: `${capability} not advertised` };
   }
 
-  const adapter: ProviderAdapter = {
+  const adapter: BridgeProtocolAdapter = {
     id: options.id,
-    displayName: options.displayName,
     capabilities,
     // The handshake owns approval-policy placement; before it completes the
     // runtime-owned default is the safe reading (every request re-checked).
@@ -267,6 +339,59 @@ export function createBridgeProtocolAdapter(
                 : {}),
             },
           };
+        case "provider/health":
+          return {
+            kind: "request",
+            method: BRIDGE_REQUEST_METHODS.experimentalProviderHealth,
+            params: {
+              providerId: options.id,
+              ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+              ...(options.staticProviderOptions !== undefined
+                ? { providerOptions: options.staticProviderOptions }
+                : {}),
+            },
+          };
+        case "provider/usage":
+          return {
+            kind: "request",
+            method: BRIDGE_REQUEST_METHODS.experimentalProviderUsage,
+            params: {
+              providerId: options.id,
+              ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+              ...(options.staticProviderOptions !== undefined
+                ? { providerOptions: options.staticProviderOptions }
+                : {}),
+            },
+          };
+        case "provider/installation/status":
+          return {
+            kind: "request",
+            method:
+              BRIDGE_REQUEST_METHODS.experimentalProviderInstallationStatus,
+            params: {
+              providerId: options.id,
+              ...(command.requirement !== undefined
+                ? { requirement: command.requirement }
+                : {}),
+              ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+              ...(options.staticProviderOptions !== undefined
+                ? { providerOptions: options.staticProviderOptions }
+                : {}),
+            },
+          };
+        case "provider/installation/run":
+          return {
+            kind: "request",
+            method: BRIDGE_REQUEST_METHODS.experimentalProviderInstallationRun,
+            params: {
+              providerId: options.id,
+              action: command.action,
+              ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+              ...(options.staticProviderOptions !== undefined
+                ? { providerOptions: options.staticProviderOptions }
+                : {}),
+            },
+          };
         case "skills/configure":
           return {
             kind: "request",
@@ -280,7 +405,6 @@ export function createBridgeProtocolAdapter(
             params: {
               threadId: command.threadId,
               cwd: command.cwd,
-              ...(command.input !== undefined ? { input: command.input } : {}),
               options: toBridgeWireOptions(
                 command.options,
                 options.staticProviderOptions,
@@ -384,7 +508,16 @@ export function createBridgeProtocolAdapter(
             params: {
               threadId: command.threadId,
               providerThreadId: command.providerThreadId,
-              expectedTurnId: command.expectedTurnId,
+              // Central minting made turn ids runtime-owned: a bridge
+              // receives its provider's own turn id back (the assembler's
+              // reverse map) and does zero id translation. Bridges without
+              // native turn ids (pi, acp) have no mapping, so the bb id
+              // passes through unchanged.
+              expectedTurnId:
+                deltaAssembler.getProviderTurnId(
+                  command.threadId,
+                  command.expectedTurnId,
+                ) ?? command.expectedTurnId,
               input: command.input,
               clientRequestId: command.clientRequestId,
               options: toBridgeWireOptions(
@@ -405,7 +538,14 @@ export function createBridgeProtocolAdapter(
               // a release. Phase 2a threads the daemon's explicit intent
               // through instead.
               intent: command.activeTurnId !== null ? "interrupt" : "release",
-              activeTurnId: command.activeTurnId,
+              // Same reverse mapping as turn/steer's expectedTurnId.
+              activeTurnId:
+                command.activeTurnId === null
+                  ? null
+                  : (deltaAssembler.getProviderTurnId(
+                      command.threadId,
+                      command.activeTurnId,
+                    ) ?? command.activeTurnId),
             },
           };
         case "thread/discard":
@@ -467,39 +607,77 @@ export function createBridgeProtocolAdapter(
             params: {
               protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
               client: { name: "bb", version: "1.0.0" },
+              // The assembler's grammar range, so a bridge that speaks a
+              // wider range emits only what this runtime can assemble.
+              grammarVersions: ASSEMBLER_GRAMMAR_VERSIONS,
             },
           },
           onResult(result) {
             const parsed = initializeResultSchema.safeParse(result);
-            if (parsed.success) {
-              handshake = parsed.data.capabilities;
+            if (!parsed.success) {
+              // A malformed handshake is as fatal as a wrong version: falling
+              // back to the default capabilities would run the bridge on
+              // guesses (and silently mask the shape drift that produced it).
+              // The post-initialize request is `required`, so this throw
+              // aborts the provider spawn as a legible startup error.
+              throw new Error(
+                `Provider bridge "${options.id}" answered initialize with a malformed result (${parsed.error.issues
+                  .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+                  .join(
+                    "; ",
+                  )}). The bridge and this runtime cannot negotiate a handshake; update or fix the "${options.id}" provider plugin.`,
+              );
             }
+            // The version gates the handshake: a bridge on another major
+            // revision speaks a timeline dialect this runtime does not
+            // (version 1 emitted `thread/event`, which no longer exists), so
+            // failing startup legibly beats a silently empty timeline. The
+            // post-initialize request is `required`, so this throw aborts the
+            // provider spawn and surfaces the message as the startup error.
+            if (
+              parsed.data.protocolVersion !== PROVIDER_BRIDGE_PROTOCOL_VERSION
+            ) {
+              throw new Error(
+                `Provider bridge "${options.id}" speaks Provider Bridge Protocol version ${parsed.data.protocolVersion}, but this runtime requires version ${PROVIDER_BRIDGE_PROTOCOL_VERSION}. Update the "${options.id}" provider plugin to a build published for protocol version ${PROVIDER_BRIDGE_PROTOCOL_VERSION}.`,
+              );
+            }
+            // Same gate for the delta grammar: a bridge whose range shares
+            // no version with the assembler's would connect and then have
+            // every `thread/delta` refused, which is the silently empty
+            // timeline the version gate above exists to prevent.
+            const grammarVersion = negotiateGrammarVersion(
+              ASSEMBLER_GRAMMAR_VERSIONS,
+              parsed.data.capabilities.grammarVersions,
+            );
+            if (grammarVersion === null) {
+              const [bridgeMin, bridgeMax] =
+                parsed.data.capabilities.grammarVersions;
+              const [runtimeMin, runtimeMax] = ASSEMBLER_GRAMMAR_VERSIONS;
+              throw new Error(
+                `Provider bridge "${options.id}" speaks thread/delta grammar versions ${bridgeMin}-${bridgeMax}, but this runtime assembles versions ${runtimeMin}-${runtimeMax}. Update the "${options.id}" provider plugin or bb so the two ranges overlap.`,
+              );
+            }
+            handshake = parsed.data.capabilities;
           },
         },
       ];
-    },
-
-    prepareTurnStart: noPreparedProviderCommandDispatch,
-
-    /**
-     * The bridge is the only side that knows about provider work bb models as
-     * something other than a background task (codex's native subagents are
-     * tool calls). It reports the current value with `thread/openWork`; a
-     * bridge that never sends it reads as no open work.
-     */
-    hasOpenThreadWork({ threadId }): boolean {
-      return threadIdsWithOpenWork.has(threadId);
     },
 
     parseModelListResult: parseAvailableModelList,
 
     translateEvent(event: ProviderRuntimeEvent): ThreadEvent[] {
       const method = event.method;
-      if (method === BRIDGE_NOTIFICATION_METHODS.threadEvent) {
-        const parsed = threadEventNotificationParamsSchema.safeParse(
+      if (method === THREAD_DELTA_NOTIFICATION_METHOD) {
+        const parsed = threadDeltaNotificationParamsSchema.safeParse(
           event.params,
         );
-        return parsed.success ? [parsed.data.event] : [];
+        if (!parsed.success) {
+          return [];
+        }
+        return deltaAssembler.assemble({
+          threadId: parsed.data.threadId,
+          deltas: parsed.data.deltas,
+        });
       }
       if (method === BRIDGE_NOTIFICATION_METHODS.threadIdentity) {
         const parsed = threadIdentityNotificationParamsSchema.safeParse(
@@ -521,7 +699,11 @@ export function createBridgeProtocolAdapter(
         const parsed = sessionReplacedNotificationParamsSchema.safeParse(
           event.params,
         );
-        if (!parsed.success || parsed.data.providerThreadId === null) {
+        if (
+          !parsed.success ||
+          parsed.data.providerThreadId === null ||
+          !parsed.data.contextLost
+        ) {
           return [];
         }
         return [
@@ -530,28 +712,12 @@ export function createBridgeProtocolAdapter(
             threadId: parsed.data.threadId,
             providerThreadId: parsed.data.providerThreadId,
             category: "general",
-            summary: parsed.data.contextLost
-              ? "Provider session was replaced; provider-side context was lost."
-              : "Provider session was replaced.",
+            summary:
+              "Provider session was replaced; provider-side context was lost.",
             details: parsed.data.reason,
             scope: { kind: "thread" },
           },
         ];
-      }
-      if (method === BRIDGE_NOTIFICATION_METHODS.threadOpenWork) {
-        // Not a timeline event: it only updates the reaper's view of whether
-        // stopping this thread would destroy live provider work.
-        const parsed = threadOpenWorkNotificationParamsSchema.safeParse(
-          event.params,
-        );
-        if (parsed.success) {
-          if (parsed.data.open) {
-            threadIdsWithOpenWork.add(parsed.data.threadId);
-          } else {
-            threadIdsWithOpenWork.delete(parsed.data.threadId);
-          }
-        }
-        return [];
       }
       if (method === BRIDGE_NOTIFICATION_METHODS.error) {
         const parsed = errorNotificationParamsSchema.safeParse(event.params);
@@ -578,33 +744,69 @@ export function createBridgeProtocolAdapter(
       return [];
     },
 
-    // Canonical bridges emit turn/input/accepted and session-lifecycle events
-    // themselves; the adapter synthesizes nothing.
+    decodeRecoveryHint(
+      event: ProviderRuntimeEvent,
+    ): ProviderRecoveryHint | null {
+      if (event.method !== BRIDGE_NOTIFICATION_METHODS.providerRecovery) {
+        return null;
+      }
+      const parsed = providerRecoveryNotificationSchema.safeParse(event.params);
+      if (!parsed.success) {
+        // A malformed hint is dropped like any other malformed notification:
+        // the bridge's `provider/error` delta beside it carries the
+        // user-visible consequence.
+        return null;
+      }
+      return {
+        ...(parsed.data.threadId === undefined
+          ? {}
+          : { threadId: parsed.data.threadId }),
+        kind: parsed.data.kind,
+        message: parsed.data.message,
+        retryable: parsed.data.retryable,
+      };
+    },
+
+    // Input acceptance rides `input.accepted` deltas through the assembler;
+    // the adapter synthesizes nothing on command dispatch.
     translateAcceptedCommand: () => [],
 
     decodeToolCallRequest(
       request: ProviderInboundRequest,
     ): DecodedToolCallRequest | null {
+      if (typeof request.id !== "string" && typeof request.id !== "number") {
+        return null;
+      }
+      const decoded = decodeNormalizedProviderToolCallRequest(
+        request.id,
+        request.method,
+        request.params,
+      );
+      if (decoded === null) {
+        return decoded;
+      }
+      const marker = providerNativeIdsParamsSchema.safeParse(request.params);
       if (
-        request.method !== BRIDGE_INBOUND_REQUEST_METHODS.toolCall ||
-        (typeof request.id !== "string" && typeof request.id !== "number")
+        marker.success !== true ||
+        marker.data.providerNativeIds !== true ||
+        decoded.threadId === undefined
       ) {
-        return null;
+        return decoded;
       }
-      const parsed = toolCallParamsSchema.safeParse(request.params);
-      if (!parsed.success) {
-        return null;
-      }
+      // Provider-native ids: translate through the assembler's maps so the
+      // runtime routes against the timeline's own turn/item ids. Unknown ids
+      // pass through unchanged (the maps only miss when the id never appeared
+      // on the thread's delta stream).
       return {
-        requestId: request.id,
-        providerThreadId: parsed.data.providerThreadId,
-        turnId: parsed.data.turnId,
-        callId: parsed.data.callId,
-        tool: parsed.data.tool,
-        ...(parsed.data.arguments !== undefined
-          ? { arguments: parsed.data.arguments }
-          : {}),
-        ...(parsed.data.threadId ? { threadId: parsed.data.threadId } : {}),
+        ...decoded,
+        turnId:
+          decoded.turnId === null
+            ? null
+            : (deltaAssembler.getBbTurnId(decoded.threadId, decoded.turnId) ??
+              decoded.turnId),
+        callId:
+          deltaAssembler.getBbItemId(decoded.threadId, decoded.callId) ??
+          decoded.callId,
       };
     },
 
@@ -621,13 +823,36 @@ export function createBridgeProtocolAdapter(
       if (!parsed.success) {
         return null;
       }
+      const { providerNativeIds, threadId, ...decoded } = parsed.data;
+      let turnId = decoded.turnId;
+      let payload = decoded.payload;
+      if (providerNativeIds === true && threadId !== undefined) {
+        // Provider-native ids: the approval subject must reference the item
+        // id the app's timeline carries (the server materializes the approval
+        // row under subject.itemId), and the turn id must be the assembler's.
+        turnId =
+          turnId === null
+            ? null
+            : (deltaAssembler.getBbTurnId(threadId, turnId) ?? turnId);
+        if (payload.kind === "approval") {
+          payload = {
+            ...payload,
+            subject: {
+              ...payload.subject,
+              itemId:
+                deltaAssembler.getBbItemId(threadId, payload.subject.itemId) ??
+                payload.subject.itemId,
+            },
+          };
+        }
+      }
       return {
         requestId: request.id,
         method: request.method,
-        providerThreadId: parsed.data.providerThreadId,
-        turnId: parsed.data.turnId,
-        payload: parsed.data.payload,
-        ...(parsed.data.threadId ? { threadId: parsed.data.threadId } : {}),
+        providerThreadId: decoded.providerThreadId,
+        turnId,
+        payload,
+        ...(threadId ? { threadId } : {}),
       };
     },
 

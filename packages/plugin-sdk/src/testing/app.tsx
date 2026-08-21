@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
   type ComponentType,
   type ReactElement,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { act, render, type RenderResult } from "@testing-library/react";
@@ -29,6 +30,7 @@ import {
   type PluginHomepageSectionRegistration,
   type PluginMessageActionRegistration,
   type PluginMessageDirectiveRegistration,
+  type PluginDiffRendererRegistration,
   type PluginNavPanelRegistration,
   type PluginNewThreadPanelActionRegistration,
   type PluginPendingInteractionRegistration,
@@ -43,7 +45,9 @@ import {
   type PluginSidebarThreadActions,
   type PluginSidebarThreadPullRequestState,
   type PluginSidebarThreadSplit,
+  type PluginProvidersState,
   type PluginSidebarThreadsState,
+  type PluginSourceCodeRendererRegistration,
   type PluginThreadHeaderActionRegistration,
   type PluginThreadListRegistration,
   type PluginThreadPanelActionRegistration,
@@ -51,12 +55,22 @@ import {
   type PluginRpcResult,
   type StandardSchemaV1InferInput,
   type MarkdownProps,
+  type ExperimentalUrlLinkProps,
+  type ExperimentalFileLinkProps,
+  type ExperimentalFileOpenOptions,
+  type ExperimentalAppPanel,
+  type ExperimentalFixedTabTargetState,
+  type ExperimentalOpenFixedTabOptions,
+  type ExperimentalPluginFixedTabReference,
   type NewThreadComposerProps,
   type ThreadChatProps,
+  type DiffProps,
+  type SourceCodeProps,
   type JsonValue,
 } from "@get-bb/plugin-sdk";
 import { isComposerDraftEmpty } from "../internal/composer-view.js";
 import { normalizePluginThreadRowStatus } from "../internal/composer-customization-validation.js";
+import { normalizeExperimentalFileOpenOptions } from "../internal/file-navigation-validation.js";
 import { collectPluginAppRegistrations } from "../internal/plugin-app-collector.js";
 
 /**
@@ -107,7 +121,23 @@ export type NavigateCall =
   | {
       method: "openThreadPanel";
       options: Parameters<BbNavigate["openThreadPanel"]>[0];
+    }
+  | { method: "experimental_openUrl"; url: string }
+  | {
+      method: "experimental_openFilePreview";
+      options: ExperimentalFileOpenOptions;
+    }
+  | {
+      method: "experimental_openFileExternally";
+      options: ExperimentalFileOpenOptions;
     };
+
+export interface ExperimentalFixedTabOpenCall {
+  surface: ExperimentalOpenFixedTabOptions<JsonValue>["surface"];
+  panelId: string;
+  tabId: string;
+  target?: JsonValue;
+}
 
 export interface ComposerLog {
   /** Latest plain text in this isolated composer scope. */
@@ -145,12 +175,27 @@ interface SlotEnv {
   bbContext: BbContext;
   navigate: BbNavigate;
   navigateCalls: NavigateCall[];
+  appPanel: ExperimentalAppPanel;
+  experimental_fixedTabOpenCalls: ExperimentalFixedTabOpenCall[];
+  fixedTabTarget: TestFixedTabTargetStore;
   composer: TestComposerStore;
   composerLog: ComposerLog;
   sidebarThreads: PluginSidebarThreadsState;
   sidebarActions: PluginSidebarThreadActions;
   sidebarActionCalls: SidebarActionCall[];
   sidebarPullRequests: ReadonlyMap<string, PluginSidebarPullRequest>;
+  providers: PluginProvidersState;
+}
+
+interface TestFixedTabTargetStore {
+  clear(sequence: number): void;
+  getSnapshot(): {
+    panelId: string;
+    sequence: number;
+    tabId: string;
+    target: JsonValue;
+  } | null;
+  subscribe(listener: () => void): () => void;
 }
 
 /** One recorded `experimental_useSidebarThreadActions()` call. */
@@ -285,6 +330,97 @@ function TestMarkdown({ content, className }: MarkdownProps) {
   );
 }
 
+/** Anchor-faithful stand-in backed by the same navigation recorder as the hook. */
+function TestUrlLink({
+  href,
+  onClick,
+  rel,
+  target,
+  ...anchorProps
+}: ExperimentalUrlLinkProps) {
+  const navigate = useSlotEnv("experimental_UrlLink").navigate;
+  const normalizedTarget = target?.toLowerCase();
+  const opensNewBrowsingContext =
+    normalizedTarget !== undefined &&
+    normalizedTarget !== "" &&
+    normalizedTarget !== "_self" &&
+    normalizedTarget !== "_parent" &&
+    normalizedTarget !== "_top" &&
+    normalizedTarget !== "_unfencedtop";
+  const relTokens = rel?.split(/\s+/u).filter(Boolean) ?? [];
+  const normalizedRelTokens = relTokens.map((token) => token.toLowerCase());
+  const resolvedRel =
+    opensNewBrowsingContext && !normalizedRelTokens.includes("opener")
+      ? [
+          ...relTokens,
+          ...(normalizedRelTokens.includes("noopener") ? [] : ["noopener"]),
+          ...(normalizedRelTokens.includes("noreferrer") ? [] : ["noreferrer"]),
+        ].join(" ")
+      : rel;
+  return (
+    <a
+      {...anchorProps}
+      href={href}
+      target={target}
+      rel={resolvedRel}
+      onClick={(event: ReactMouseEvent<HTMLAnchorElement>) => {
+        onClick?.(event);
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.currentTarget.hasAttribute("download") ||
+          event.currentTarget.hasAttribute("target")
+        ) {
+          return;
+        }
+        if (navigate.experimental_openUrl(href)) event.preventDefault();
+      }}
+    />
+  );
+}
+
+/** Anchor-faithful file-link stand-in backed by the navigation recorder. */
+function TestFileLink({
+  target,
+  location = null,
+  onClick,
+  ...anchorProps
+}: ExperimentalFileLinkProps) {
+  const navigate = useSlotEnv("experimental_FileLink").navigate;
+  const options = normalizeExperimentalFileOpenOptions({ target, location });
+  const href =
+    options === null
+      ? undefined
+      : `./${encodeURIComponent(options.target.path)}`;
+  return (
+    <a
+      {...anchorProps}
+      href={href}
+      onClick={(event: ReactMouseEvent<HTMLAnchorElement>) => {
+        onClick?.(event);
+        if (
+          options === null ||
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.currentTarget.hasAttribute("download")
+        ) {
+          return;
+        }
+        event.preventDefault();
+        navigate.experimental_openFilePreview(options);
+      }}
+    />
+  );
+}
+
 /**
  * Stand-in for the host-owned new-thread composer: a textarea plus a submit
  * button that calls `onSubmit` with a fixed, obviously-synthetic request, so
@@ -360,6 +496,65 @@ function TestNewThreadComposer({
   );
 }
 
+/**
+ * Stand-in for the host-owned source viewer: emits the raw source in a
+ * recognizable wrapper carrying the resolved presentation, so plugin tests can
+ * assert what they asked the host to render without the real highlighter.
+ */
+function TestSourceCode({
+  content,
+  path,
+  overflow = "scroll",
+  highlightedLines = null,
+  className,
+}: SourceCodeProps) {
+  return (
+    <pre
+      data-testid="bb-source-code"
+      data-path={path}
+      data-overflow={overflow}
+      data-highlighted-lines={
+        highlightedLines === null
+          ? ""
+          : `${highlightedLines.start}-${highlightedLines.end}`
+      }
+      className={className}
+    >
+      {content}
+    </pre>
+  );
+}
+
+/**
+ * Stand-in for the host-owned diff viewer: emits the raw patch in a
+ * recognizable wrapper carrying the resolved presentation.
+ */
+function TestDiff({
+  patch,
+  path,
+  view = "unified",
+  overflow = "scroll",
+  showLineNumbers = true,
+  experimental_fullFileContents,
+  className,
+}: DiffProps) {
+  return (
+    <pre
+      data-testid="bb-diff"
+      data-path={path}
+      data-view={view}
+      data-overflow={overflow}
+      data-show-line-numbers={showLineNumbers ? "true" : "false"}
+      data-has-full-file-contents={
+        experimental_fullFileContents === undefined ? "false" : "true"
+      }
+      className={className}
+    >
+      {patch}
+    </pre>
+  );
+}
+
 const testPluginSdkApp = {
   definePluginApp,
   useRpc<
@@ -406,6 +601,37 @@ const testPluginSdkApp = {
   useBbNavigate(): BbNavigate {
     return useSlotEnv("useBbNavigate").navigate;
   },
+  experimental_useAppPanel(): ExperimentalAppPanel {
+    return useSlotEnv("experimental_useAppPanel").appPanel;
+  },
+  experimental_useFixedTabTarget<Target extends JsonValue>(
+    tab: ExperimentalPluginFixedTabReference<Target>,
+  ): ExperimentalFixedTabTargetState<Target> | null {
+    const store = useSlotEnv("experimental_useFixedTabTarget").fixedTabTarget;
+    const state = useSyncExternalStore(
+      store.subscribe,
+      store.getSnapshot,
+      store.getSnapshot,
+    );
+    if (
+      state === null ||
+      state.panelId !== tab.panelId ||
+      state.tabId !== tab.id ||
+      tab.experimental_target === undefined
+    ) {
+      return null;
+    }
+    try {
+      if (!tab.experimental_target.validate(state.target)) return null;
+    } catch {
+      return null;
+    }
+    return {
+      clear: () => store.clear(state.sequence),
+      sequence: state.sequence,
+      target: state.target,
+    };
+  },
   useComposer(): PluginComposerApi {
     const composer = useSlotEnv("useComposer").composer;
     const version = useSyncExternalStore(
@@ -424,9 +650,16 @@ const testPluginSdkApp = {
   },
   ThreadChat: TestThreadChat,
   Markdown: TestMarkdown,
+  experimental_FileLink: TestFileLink,
+  experimental_UrlLink: TestUrlLink,
   experimental_NewThreadComposer: TestNewThreadComposer,
+  experimental_SourceCode: TestSourceCode,
+  experimental_Diff: TestDiff,
   experimental_useSidebarThreads(): PluginSidebarThreadsState {
     return useSlotEnv("experimental_useSidebarThreads").sidebarThreads;
+  },
+  experimental_useProviders(): PluginProvidersState {
+    return useSlotEnv("experimental_useProviders").providers;
   },
   experimental_useSidebarThreadActions(): PluginSidebarThreadActions {
     return useSlotEnv("experimental_useSidebarThreadActions").sidebarActions;
@@ -515,6 +748,8 @@ export interface CapturedPluginApp {
   threadLists: PluginThreadListRegistration[];
   threadHeaderActions: PluginThreadHeaderActionRegistration[];
   fileOpeners: PluginFileOpenerRegistration[];
+  sourceCodeRenderers: PluginSourceCodeRendererRegistration[];
+  diffRenderers: PluginDiffRendererRegistration[];
   messageDirectives: PluginMessageDirectiveRegistration[];
   messageActions: PluginMessageActionRegistration[];
   providerIcons: PluginProviderIconRegistration[];
@@ -727,6 +962,11 @@ export interface RenderSlotOptions<
    */
   sidebarThreads?: Partial<PluginSidebarThreadsState>;
   /**
+   * The provider directory `experimental_useProviders()` reports. Omitted →
+   * a ready, empty list. Pass `{ status: "loading" }` to test that branch.
+   */
+  providers?: Partial<PluginProvidersState>;
+  /**
    * Pull requests `experimental_useSidebarThreadPullRequest()` reports, keyed
    * by thread id. Omitted → every thread reports none.
    */
@@ -735,6 +975,20 @@ export interface RenderSlotOptions<
   openThreadPanel?: (
     options: Parameters<BbNavigate["openThreadPanel"]>[0],
   ) => boolean;
+  /** Host acceptance for URL intents from the hook or `experimental_UrlLink`. */
+  openUrl?: (url: string) => boolean;
+  /** Host acceptance for preview intents from the hook or file link. */
+  openFilePreview?: (options: ExperimentalFileOpenOptions) => boolean;
+  /** Host acceptance for preferred-external file intents. */
+  openFileExternally?: (options: ExperimentalFileOpenOptions) => boolean;
+  /** Host acceptance for an owner-scoped fixed-tab selection. */
+  experimental_openFixedTab?: (call: ExperimentalFixedTabOpenCall) => boolean;
+  /** Initial session target visible to `experimental_useFixedTabTarget`. */
+  experimental_fixedTabTarget?: {
+    panelId: string;
+    tabId: string;
+    target: JsonValue;
+  };
 }
 
 /** Host-originated inputs a slot test can drive deterministically. */
@@ -760,6 +1014,8 @@ export interface RenderedSlotInspectionState {
   readonly rpcCalls: RpcCall[];
   /** Every `useBbNavigate()` call, in order. */
   readonly navigateCalls: NavigateCall[];
+  /** Every validated `experimental_useAppPanel().openFixedTab` call. */
+  readonly experimental_fixedTabOpenCalls: ExperimentalFixedTabOpenCall[];
   /** Every `experimental_useSidebarThreadActions()` call, in order. */
   readonly sidebarActionCalls: SidebarActionCall[];
   /** Everything written through `useComposer()`. */
@@ -881,6 +1137,73 @@ export function renderSlot<
   };
 
   const navigateCalls: NavigateCall[] = [];
+  const experimental_fixedTabOpenCalls: ExperimentalFixedTabOpenCall[] = [];
+  let fixedTabTargetSnapshot =
+    options.experimental_fixedTabTarget === undefined
+      ? null
+      : {
+          panelId: options.experimental_fixedTabTarget.panelId,
+          sequence: 1,
+          tabId: options.experimental_fixedTabTarget.tabId,
+          target: strictJsonRoundTrip(
+            options.experimental_fixedTabTarget.target,
+            "fixed tab target",
+          ),
+        };
+  const fixedTabTargetListeners = new Set<() => void>();
+  const fixedTabTarget: TestFixedTabTargetStore = {
+    getSnapshot: () => fixedTabTargetSnapshot,
+    subscribe(listener) {
+      fixedTabTargetListeners.add(listener);
+      return () => fixedTabTargetListeners.delete(listener);
+    },
+    clear(sequence) {
+      if (fixedTabTargetSnapshot?.sequence !== sequence) return;
+      fixedTabTargetSnapshot = null;
+      for (const listener of fixedTabTargetListeners) listener();
+    },
+  };
+  const appPanel: ExperimentalAppPanel = {
+    openFixedTab(panelOptions) {
+      let target: JsonValue | undefined;
+      if (panelOptions.target !== undefined) {
+        try {
+          target = strictJsonRoundTrip(
+            panelOptions.target,
+            "fixed tab open target",
+          );
+        } catch {
+          return false;
+        }
+        if (panelOptions.tab.experimental_target === undefined) return false;
+        try {
+          if (!panelOptions.tab.experimental_target.validate(target)) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      const call: ExperimentalFixedTabOpenCall = {
+        surface: panelOptions.surface,
+        panelId: panelOptions.tab.panelId,
+        tabId: panelOptions.tab.id,
+        ...(target === undefined ? {} : { target }),
+      };
+      experimental_fixedTabOpenCalls.push(call);
+      const accepted = options.experimental_openFixedTab?.(call) ?? false;
+      if (accepted && target !== undefined) {
+        fixedTabTargetSnapshot = {
+          panelId: panelOptions.tab.panelId,
+          sequence: (fixedTabTargetSnapshot?.sequence ?? 0) + 1,
+          tabId: panelOptions.tab.id,
+          target,
+        };
+        for (const listener of fixedTabTargetListeners) listener();
+      }
+      return accepted;
+    },
+  };
   const sidebarActionCalls: SidebarActionCall[] = [];
   const sidebarPullRequests = new Map(
     Object.entries(options.sidebarPullRequests ?? {}),
@@ -889,6 +1212,10 @@ export function renderSlot<
     status: options.sidebarThreads?.status ?? "ready",
     threads: options.sidebarThreads?.threads ?? [],
     projects: options.sidebarThreads?.projects ?? [],
+  };
+  const providers: PluginProvidersState = {
+    status: options.providers?.status ?? "ready",
+    providers: options.providers?.providers ?? [],
   };
   const sidebarActions: PluginSidebarThreadActions = {
     open(threadId, openOptions) {
@@ -946,6 +1273,24 @@ export function renderSlot<
         options: panelOptions,
       });
       return options.openThreadPanel?.(panelOptions) ?? false;
+    },
+    experimental_openUrl(url) {
+      navigateCalls.push({ method: "experimental_openUrl", url });
+      return options.openUrl?.(url) ?? false;
+    },
+    experimental_openFilePreview(fileOptions) {
+      navigateCalls.push({
+        method: "experimental_openFilePreview",
+        options: fileOptions,
+      });
+      return options.openFilePreview?.(fileOptions) ?? false;
+    },
+    experimental_openFileExternally(fileOptions) {
+      navigateCalls.push({
+        method: "experimental_openFileExternally",
+        options: fileOptions,
+      });
+      return options.openFileExternally?.(fileOptions) ?? false;
     },
   };
 
@@ -1055,12 +1400,16 @@ export function renderSlot<
     bbContext: { projectId, threadId },
     navigate,
     navigateCalls,
+    appPanel,
+    experimental_fixedTabOpenCalls,
+    fixedTabTarget,
     composer,
     composerLog,
     sidebarThreads,
     sidebarActions,
     sidebarActionCalls,
     sidebarPullRequests,
+    providers,
   };
 
   const releaseComposerOwnership = (): void => {
@@ -1129,6 +1478,7 @@ export function renderSlot<
     setComposerText,
     setComposerScope,
     navigateCalls,
+    experimental_fixedTabOpenCalls,
     sidebarActionCalls,
     composer: composerLog,
     behavior: {
@@ -1140,6 +1490,7 @@ export function renderSlot<
     inspection: {
       rpcCalls,
       navigateCalls,
+      experimental_fixedTabOpenCalls,
       sidebarActionCalls,
       composer: composerLog,
     },
