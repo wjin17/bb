@@ -24,6 +24,8 @@ export interface ResponsiveOverlayContextValue {
 }
 
 const RESPONSIVE_DRAWER_REALIZE_FALLBACK_MS = 120;
+const RESPONSIVE_DRAWER_MAX_VIEWPORT_HEIGHT_RATIO = 0.92;
+const RESPONSIVE_DRAWER_KEYBOARD_MIN_HEIGHT_PX = 100;
 
 function resetDrawerKeyboardStyles(drawerElement: HTMLElement | null): void {
   if (drawerElement === null) return;
@@ -325,6 +327,7 @@ interface PersistentResponsiveDrawerShellProps {
   contentClassName?: string;
   motionDurationMs?: number;
   onContentAnimationEnd?: (open: boolean) => void;
+  followVisualViewport?: boolean;
   children: React.ReactNode;
 }
 
@@ -479,6 +482,7 @@ export function PersistentResponsiveDrawerShell({
   contentClassName,
   motionDurationMs = 220,
   onContentAnimationEnd,
+  followVisualViewport = false,
   children,
 }: PersistentResponsiveDrawerShellProps) {
   const panelRef = React.useRef<HTMLDivElement>(null);
@@ -542,6 +546,45 @@ export function PersistentResponsiveDrawerShell({
       unregister();
     };
   }, [open, requestClose]);
+
+  React.useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const visualViewport = window.visualViewport;
+    if (!open || !followVisualViewport || panel === null || !visualViewport) {
+      return;
+    }
+
+    const updatePanelForVisualViewport = () => {
+      const obscuredHeight = Math.max(
+        0,
+        window.innerHeight - visualViewport.height - visualViewport.offsetTop,
+      );
+      if (obscuredHeight < RESPONSIVE_DRAWER_KEYBOARD_MIN_HEIGHT_PX) {
+        resetDrawerKeyboardStyles(panel);
+        return;
+      }
+      panel.style.height = `${Math.min(
+        window.innerHeight * RESPONSIVE_DRAWER_MAX_VIEWPORT_HEIGHT_RATIO,
+        visualViewport.height,
+      )}px`;
+      panel.style.bottom = `${obscuredHeight}px`;
+    };
+
+    updatePanelForVisualViewport();
+    visualViewport.addEventListener("resize", updatePanelForVisualViewport);
+    visualViewport.addEventListener("scroll", updatePanelForVisualViewport);
+    return () => {
+      visualViewport.removeEventListener(
+        "resize",
+        updatePanelForVisualViewport,
+      );
+      visualViewport.removeEventListener(
+        "scroll",
+        updatePanelForVisualViewport,
+      );
+      resetDrawerKeyboardStyles(panel);
+    };
+  }, [followVisualViewport, open]);
 
   const previousOpenRef = React.useRef(open);
   React.useLayoutEffect(() => {
@@ -658,7 +701,7 @@ export function PersistentResponsiveDrawerShell({
         aria-hidden="true"
         data-persistent-drawer-backdrop=""
         data-state={open ? "open" : "closed"}
-        className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[1px]"
+        className="fixed inset-0 z-50 bg-black/40"
         style={{
           opacity: open ? 1 : 0,
           pointerEvents: open ? "auto" : "none",

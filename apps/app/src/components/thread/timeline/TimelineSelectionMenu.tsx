@@ -35,6 +35,7 @@ interface SelectionAction {
 export interface TimelineSelectionMenuProps {
   selection: MessageProseSelection | null;
   onAddToChat?: (text: string) => void;
+  onCopy?: (text: string) => void;
   /**
    * Plugin-contributed actions for the current selection, resolved by the
    * timeline root (each `onSelect` already carries the selection context).
@@ -132,6 +133,7 @@ function ActionButton({
 export function TimelineSelectionMenu({
   selection,
   onAddToChat,
+  onCopy,
   pluginActions = [],
   onDismiss,
 }: TimelineSelectionMenuProps) {
@@ -152,28 +154,34 @@ export function TimelineSelectionMenu({
   }, [open, onDismiss]);
 
   const anchorSide = selection?.anchorSide ?? "top";
-  const anchorLeft =
-    selection?.anchorPoint?.x ??
-    (selection === null ? 0 : selection.rect.left + selection.rect.width / 2);
-  const anchorTop =
-    selection?.anchorPoint?.y ??
-    (selection === null
-      ? 0
-      : anchorSide === "bottom"
-        ? selection.rect.bottom
-        : selection.rect.top);
-  const virtualAnchor = useMemo(
-    () => ({
-      getBoundingClientRect: () => new DOMRect(anchorLeft, anchorTop, 0, 0),
-    }),
-    [anchorLeft, anchorTop],
+  const virtualAnchor = useMemo(() => {
+    const anchorPoint = selection?.anchorPoint;
+    const rect = selection?.rect;
+    return {
+      getBoundingClientRect: () =>
+        anchorPoint
+          ? new DOMRect(anchorPoint.x, anchorPoint.y, 0, 0)
+          : (rect ?? new DOMRect()),
+    };
+  }, [selection?.anchorPoint, selection?.rect]);
+  const virtualAnchorRef = useMemo(
+    () => ({ current: virtualAnchor }),
+    [virtualAnchor],
   );
-  const virtualAnchorRef = useRef(virtualAnchor);
-  virtualAnchorRef.current = virtualAnchor;
 
   if (!selection) return null;
 
   const actions: SelectionAction[] = [
+    ...(onCopy
+      ? [
+          {
+            icon: "Copy" as const,
+            label: "Copy",
+            onSelect: (currentSelection: MessageProseSelection) =>
+              onCopy(currentSelection.text),
+          },
+        ]
+      : []),
     ...(onAddToChat
       ? [
           {

@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG } from "@bb/domain";
 import type { RuntimePermissionPolicy } from "@bb/domain";
 import {
   buildClaudeSessionParams,
@@ -18,7 +17,6 @@ const EXECUTION_CONTEXT = {
   model: "claude-sonnet-5",
   reasoningLevel: "high",
   claudeCodePermissionMode: "plan",
-  claudeCodeMockCliTraffic: { enabled: true, endpoint: "http://127.0.0.1:1" },
   workflowsEnabled: true,
   memoryEnabled: false,
   providerSubagentsEnabled: false,
@@ -40,7 +38,6 @@ const EXECUTION_CONTEXT = {
 function toCanonicalWireOptions(options: typeof EXECUTION_CONTEXT) {
   const {
     claudeCodePermissionMode,
-    claudeCodeMockCliTraffic,
     workflowsEnabled,
     memoryEnabled,
     providerSubagentsEnabled,
@@ -50,7 +47,6 @@ function toCanonicalWireOptions(options: typeof EXECUTION_CONTEXT) {
     ...core,
     providerOptions: {
       claudeCodePermissionMode,
-      claudeCodeMockCliTraffic,
       workflowsEnabled,
       memoryEnabled,
       providerSubagentsEnabled,
@@ -105,12 +101,8 @@ describe("buildClaudeSessionParams", () => {
       providerSubagentsEnabled: false,
       model: "claude-sonnet-5",
       reasoningLevel: "high",
-      claudeCodeMockCliTraffic: {
-        enabled: true,
-        endpoint: "http://127.0.0.1:1",
-      },
       disallowedTools: ["WebSearch"],
-      config: { "shell_environment_policy.set.BB_TEST": "1" },
+      config: { envVars: { BB_TEST: "1" } },
     });
     expect(params.baseInstructions).toContain("Session instructions");
   });
@@ -150,7 +142,6 @@ describe("buildClaudeSessionParams", () => {
     });
     expect(params).toMatchObject({
       workflowsEnabled: false,
-      claudeCodeMockCliTraffic: DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG,
       permissionMode: "bypassPermissions",
       approvedPlanPermissionMode: "bypassPermissions",
     });
@@ -243,7 +234,6 @@ describe("claude session workspace-write roots", () => {
         }),
       }),
     ).not.toHaveProperty("additionalWorkspaceWriteRoots");
-
   });
 
   // The roots are gated on the permission SCOPE, not the permission mode: an
@@ -289,7 +279,6 @@ describe("claude session option passthrough", () => {
         ...WORKSPACE_ACCEPT_EDITS_POLICY,
         permissionEscalation: "ask",
         providerOptions: {
-          claudeCodeMockCliTraffic: DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG,
           workflowsEnabled: false,
         },
         model: "claude-opus-4-7",
@@ -340,18 +329,17 @@ describe("claude session option passthrough", () => {
       ],
       disallowedTools: ["ExitPlanMode", "NotebookEdit", "Task"],
     });
+    // A name a shell would refuse is dropped by the name-safety filter, never
+    // passed through to the session environment.
     expect(params).toMatchObject({
       config: {
-        "shell_environment_policy.set.TEST_VAR": "123",
+        envVars: { TEST_VAR: "123" },
       },
     });
-    // A dotted name cannot be expressed as a shell-environment-policy key, so
-    // it is dropped rather than smuggled into the config as a nested path.
-    expect(params).not.toMatchObject({
-      config: {
-        "shell_environment_policy.set.BAD.KEY": "ignored",
-      },
-    });
+    expect(
+      (params as { config: { envVars: Record<string, string> } }).config
+        .envVars,
+    ).not.toHaveProperty("BAD.KEY");
   });
 
   it("maps automatic review to Claude auto", () => {
@@ -363,7 +351,6 @@ describe("claude session option passthrough", () => {
         ...WORKSPACE_AUTO_POLICY,
         permissionEscalation: "deny",
         providerOptions: {
-          claudeCodeMockCliTraffic: DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG,
           workflowsEnabled: false,
         },
       },
@@ -383,7 +370,6 @@ describe("claude session option passthrough", () => {
       options: {
         ...FULL_POLICY,
         providerOptions: {
-          claudeCodeMockCliTraffic: DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG,
           workflowsEnabled: false,
         },
       },

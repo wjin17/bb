@@ -2,6 +2,7 @@ import type {
   ComposerCustomization,
   PluginAppDefinition,
   PluginContentScriptRegistration,
+  PluginDiffRendererRegistration,
   PluginFileOpenerRegistration,
   PluginHomepageSectionRegistration,
   PluginMessageActionRegistration,
@@ -12,6 +13,7 @@ import type {
   PluginProviderIconRegistration,
   PluginSettingsSectionRegistration,
   PluginSidebarFooterActionRegistration,
+  PluginSourceCodeRendererRegistration,
   PluginThreadHeaderActionRegistration,
   PluginThreadListRegistration,
   PluginThreadPanelActionRegistration,
@@ -28,6 +30,10 @@ import {
   requireUniqueId,
 } from "./composer-customization-validation.js";
 
+type PluginNavPanelFixedTabRegistration = NonNullable<
+  PluginNavPanelRegistration["experimental_fixedTabs"]
+>[number];
+
 /** Validated registrations produced by one plugin app setup execution. */
 export interface CollectedPluginAppRegistrations {
   homepageSections: PluginHomepageSectionRegistration[];
@@ -41,6 +47,8 @@ export interface CollectedPluginAppRegistrations {
   threadLists: PluginThreadListRegistration[];
   threadHeaderActions: PluginThreadHeaderActionRegistration[];
   fileOpeners: PluginFileOpenerRegistration[];
+  sourceCodeRenderers: PluginSourceCodeRendererRegistration[];
+  diffRenderers: PluginDiffRendererRegistration[];
   messageDirectives: PluginMessageDirectiveRegistration[];
   messageActions: PluginMessageActionRegistration[];
   providerIcons: PluginProviderIconRegistration[];
@@ -70,6 +78,8 @@ export function collectPluginAppRegistrations(
     threadLists: [],
     threadHeaderActions: [],
     fileOpeners: [],
+    sourceCodeRenderers: [],
+    diffRenderers: [],
     messageDirectives: [],
     messageActions: [],
     providerIcons: [],
@@ -87,6 +97,8 @@ export function collectPluginAppRegistrations(
     threadList: new Set<string>(),
     threadHeaderAction: new Set<string>(),
     fileOpener: new Set<string>(),
+    sourceCodeRenderer: new Set<string>(),
+    diffRenderer: new Set<string>(),
     messageDirective: new Set<string>(),
     messageAction: new Set<string>(),
     providerIcon: new Set<string>(),
@@ -126,6 +138,7 @@ export function collectPluginAppRegistrations(
         const kind = "slots.navPanel";
         const id = requireSlotId(kind, registration?.id);
         requireUniqueId(kind, seenIds.navPanel, id);
+        const panelId = id;
         const path = requireNonEmptyString(kind, "path", registration.path);
         if (!PLUGIN_SLOT_ID_PATTERN.test(path)) {
           throw new Error(
@@ -148,12 +161,87 @@ export function collectPluginAppRegistrations(
             `${kind}: "experimental_sidebarAccessory" must be a React component function when set`,
           );
         }
+        const experimentalFixedTabs: PluginNavPanelFixedTabRegistration[] =
+          (() => {
+            if (registration.experimental_fixedTabs === undefined) return [];
+            if (!Array.isArray(registration.experimental_fixedTabs)) {
+              throw new Error(
+                `${kind}: "experimental_fixedTabs" must be an array when set`,
+              );
+            }
+            const seenFixedTabIds = new Set<string>();
+            return registration.experimental_fixedTabs.map((value, index) => {
+              const fixedTabKind = `${kind}.experimental_fixedTabs[${index}]`;
+              const fixedTab = value as Record<string, unknown> | null;
+              const id = requireSlotId(fixedTabKind, fixedTab?.id);
+              requireUniqueId(fixedTabKind, seenFixedTabIds, id);
+              const layout = fixedTab?.layout;
+              if (
+                layout !== undefined &&
+                layout !== "padded" &&
+                layout !== "flush"
+              ) {
+                throw new Error(
+                  `${fixedTabKind}: "layout" must be "padded" or "flush" when set`,
+                );
+              }
+              const fixedTabPanelId = requireNonEmptyString(
+                fixedTabKind,
+                "panelId",
+                fixedTab?.panelId,
+              );
+              if (fixedTabPanelId !== panelId) {
+                throw new Error(
+                  `${fixedTabKind}: "panelId" must match its containing navPanel id ${JSON.stringify(panelId)}`,
+                );
+              }
+              const experimentalTarget = fixedTab?.experimental_target;
+              if (
+                experimentalTarget !== undefined &&
+                (typeof experimentalTarget !== "object" ||
+                  experimentalTarget === null ||
+                  typeof Reflect.get(experimentalTarget, "validate") !==
+                    "function")
+              ) {
+                throw new Error(
+                  `${fixedTabKind}: "experimental_target.validate" must be a function when set`,
+                );
+              }
+              return {
+                id,
+                panelId: fixedTabPanelId,
+                title: requireNonEmptyString(
+                  fixedTabKind,
+                  "title",
+                  fixedTab?.title,
+                ),
+                icon: requireNonEmptyString(
+                  fixedTabKind,
+                  "icon",
+                  fixedTab?.icon,
+                ),
+                component: requireComponent<
+                  PluginNavPanelFixedTabRegistration["component"]
+                >(fixedTabKind, fixedTab?.component),
+                ...(layout === undefined ? {} : { layout }),
+                ...(experimentalTarget === undefined
+                  ? {}
+                  : {
+                      experimental_target:
+                        experimentalTarget as PluginNavPanelFixedTabRegistration["experimental_target"],
+                    }),
+              };
+            });
+          })();
         collected.navPanels.push({
           id,
           title: requireNonEmptyString(kind, "title", registration.title),
           icon: requireNonEmptyString(kind, "icon", registration.icon),
           path,
           component: requireComponent(kind, registration.component),
+          ...(experimentalFixedTabs.length > 0
+            ? { experimental_fixedTabs: experimentalFixedTabs }
+            : {}),
           ...(registration.experimental_sidebarAccessory !== undefined
             ? {
                 experimental_sidebarAccessory:
@@ -300,6 +388,38 @@ export function collectPluginAppRegistrations(
           id,
           title: requireNonEmptyString(kind, "title", registration.title),
           extensions,
+          component: requireComponent(kind, registration.component),
+        });
+      },
+      experimental_sourceCodeRenderer(registration) {
+        const kind = "slots.experimental_sourceCodeRenderer";
+        const id = requireSlotId(kind, registration?.id);
+        requireUniqueId(kind, seenIds.sourceCodeRenderer, id);
+        const description = requireOptionalString(
+          kind,
+          "description",
+          registration.description,
+        );
+        collected.sourceCodeRenderers.push({
+          id,
+          title: requireNonEmptyString(kind, "title", registration.title),
+          ...(description !== undefined ? { description } : {}),
+          component: requireComponent(kind, registration.component),
+        });
+      },
+      experimental_diffRenderer(registration) {
+        const kind = "slots.experimental_diffRenderer";
+        const id = requireSlotId(kind, registration?.id);
+        requireUniqueId(kind, seenIds.diffRenderer, id);
+        const description = requireOptionalString(
+          kind,
+          "description",
+          registration.description,
+        );
+        collected.diffRenderers.push({
+          id,
+          title: requireNonEmptyString(kind, "title", registration.title),
+          ...(description !== undefined ? { description } : {}),
           component: requireComponent(kind, registration.component),
         });
       },

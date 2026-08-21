@@ -68,6 +68,26 @@ describe("TimelineSelectionMenu", () => {
     ).not.toBeNull();
   });
 
+  it("copies the selected text from a touch action", () => {
+    const onCopy = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <TimelineSelectionMenu
+        selection={makeSelection()}
+        onCopy={onCopy}
+        onDismiss={onDismiss}
+      />,
+    );
+
+    const button = screen.getByRole("button", { name: "Copy" });
+    fireEvent.pointerDown(button, { pointerType: "touch" });
+    fireEvent.pointerUp(button, { pointerType: "touch" });
+
+    expect(onCopy).toHaveBeenCalledOnce();
+    expect(onCopy).toHaveBeenCalledWith("selected text");
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
   it("does not mount when no action handlers are supplied", () => {
     render(
       <TimelineSelectionMenu selection={makeSelection()} onDismiss={vi.fn()} />,
@@ -128,8 +148,7 @@ describe("TimelineSelectionMenu", () => {
       />,
     );
 
-    const button = screen.getByRole("button", { name: "Add to chat" });
-    expect(button.className).toContain("max-md:pointer-coarse:min-h-7");
+    expect(screen.getByRole("button", { name: "Add to chat" })).toBeTruthy();
     expect(document.body.querySelector('[data-side="top"]')).toBeTruthy();
   });
 
